@@ -796,16 +796,28 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
         self._armed_fc1 = None
         self._armed_bias = None
         frags, counts = self.loki.reconstruct_with_bias_count(upd_w, upd_b, target_cid=0)
+        # Cutoff learning stays on the historical 1e-3 floor. LOKI_REL_FLOOR
+        # only changes which bins are saved, so a lower discard threshold does
+        # not pull the next round's brightness law toward empty bins.
+        learn_counts = counts
+        if float(self.loki.cfg.rel_floor) != 1e-3:
+            learn_counts = self.loki.bias_counts(upd_b, rel_floor=1e-3)
+            print(f"r{int(server_round)} loki save: rel_floor={float(self.loki.cfg.rel_floor):g} "
+                  f"n_saved={int((counts != 0).sum())}")
 
         # LEAK_NOISE mapping input, read from the FC1 WEIGHT update LOKI actually
         # reconstructs from (upd_w):
         #   m_fired  = max-abs of each fired bin's Eq.9 source row (the per-bin
         #     denominator reconstruct() divides by). The clean signal, not noise.
-        # DP adds the same ABSOLUTE per-coordinate std sigma to every update
-        # coordinate, so after Eq.9 (divide row by its m_fired) bin i's fragment
-        # noise std is simply sigma / m_fired[i]. This is the SINGLE-target path
-        # (upd_w is one client's update), so no cross-client sqrt(K):
-        #   LEAK_NOISE ~= sigma / median(m_fired)   [num_clients=1]
+        # Client-wise DP adds one ABSOLUTE per-coordinate std (dp_sigma) to
+        # every update coordinate. Layer-wise noise (DP_MODE=layer) uses one
+        # std per module, shared by that layer's weight and bias. For this
+        # FC1 weight that std is the sigma on the client's
+        # `dp(layer): trap ...fc1` line.
+        # After Eq.9 (divide row by its m_fired) bin i's fragment noise std is
+        # sigma_fc1 / m_fired[i]. This is the SINGLE-target path (upd_w is one
+        # client's update), so no cross-client sqrt(K):
+        #   LEAK_NOISE ~= sigma_fc1 / median(m_fired)   [num_clients=1]
         # (reconstruction_test.dp_noise_to_leak_noise; the sqrt(K) factor there is
         # only for the aggregate _loki_reconstruct_all path). NOTE m_fired spans
         # ~100x across bins, so one scalar LEAK_NOISE only matches the MEDIAN bin.
@@ -818,7 +830,7 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
             print(f"r{int(server_round)} loki(cid0): fc1w_rms={_rms:.4g}  "
                   f"m_fired median={_mf.median():.4g} min={_mf.min():.4g} "
                   f"max={_mf.max():.4g} n_fired={_mf.numel()}  "
-                  f"[single-target: LEAK_NOISE ~= dp_sigma/m_fired]")
+                  f"[single-target: LEAK_NOISE ~= sigma_fc1/m_fired]")
         del _mass, _mf
 
         # Incremental bias learning (Sec. 4.1): refine the distribution using the
@@ -829,7 +841,7 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
         # biased, under-dispersed sub-population (it selects the lowest-gradient
         # bins) and shrinks the learned std, which bunches next round's cutoffs and
         # compounds into lower leakage.
-        fired = counts != 0
+        fired = learn_counts != 0
         if bool(fired.any()):
             # `counts` is aligned 1:1 with the per-bin cutoff that owns it:
             # FedAVG counts are per-neuron (full length); FedSGD counts are
@@ -937,11 +949,15 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
         total = 0
         for cid in cids:
             frags, mass = self.loki.reconstruct_with_fired(upd_w, target_cid=cid)
-            fired = self.loki.fired_mask(mass)
-            if bool(fired.any()):
-                fired_cutoffs.extend(cutoffs.to(fired.device)[fired].cpu().tolist())
+            # n_fired / cutoff learning stay on the historical 1e-3 floor.
+            # LOKI_REL_FLOOR is only the save filter.
+            save_floor = float(self.loki.cfg.rel_floor)
+            saved = self.loki.fired_mask(mass, save_floor)
+            learned = saved if save_floor == 1e-3 else self.loki.fired_mask(mass, 1e-3)
+            if bool(learned.any()):
+                fired_cutoffs.extend(cutoffs.to(learned.device)[learned].cpu().tolist())
                 if cid == 0:
-                    fm = mass[fired]
+                    fm = mass[learned]
                     if self.loki_symmetric:
                         tag = (f"secagg_symmetric, {agg_method}" if agg_method
                                else "secagg_symmetric")
@@ -951,17 +967,27 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
                         tag += ", target_only"
                         tag += self._sacrifice_log_suffix()
                     print(f"r{int(server_round)} loki({tag}): m_fired median={fm.median():.4g} "
-                          f"min={fm.min():.4g} max={fm.max():.4g}  n_fired={int(fired.sum())} "
+                          f"min={fm.min():.4g} max={fm.max():.4g}  n_fired={int(learned.sum())} "
                           f"[Eq.9 denom; use with dp sigma -> LEAK_NOISE]")
+                    if save_floor != 1e-3:
+                        sm = mass[saved] if bool(saved.any()) else mass[:0]
+                        _smed = float(sm.median()) if sm.numel() else float("nan")
+                        _smin = float(sm.min()) if sm.numel() else float("nan")
+                        print(f"r{int(server_round)} loki save: rel_floor={save_floor:g} "
+                              f"n_saved={int(saved.sum())} "
+                              f"m_saved median={_smed:.4g} min={_smin:.4g}")
+            elif save_floor != 1e-3 and cid == 0:
+                print(f"r{int(server_round)} loki save: rel_floor={save_floor:g} "
+                      f"n_saved={int(saved.sum())} (no bin above the 1e-3 floor)")
             if self.loki_save_fragments:
                 cdir = (os.path.join(self.loki_fragments_dir, f"client_{cid:02d}")
                         if self.loki_extract_all else self.loki_fragments_dir)
                 self.loki.save_round_fragments(
-                    frags, cdir, server_round, counts=fired.long(),
+                    frags, cdir, server_round, counts=saved.long(),
                     agg_method=agg_method,
                 )
-            total += int(fired.sum())
-            del frags, mass, fired
+            total += int(saved.sum())
+            del frags, mass, saved, learned
 
         if fired_cutoffs:
             self.loki.learn_bias_distribution(fired_cutoffs)
@@ -1069,6 +1095,16 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
         # shows both effects in one log.
         print(f"r{int(server_round)} eval: knn_acc={b_acc_knn*100:.2f}%"
               f"{f'  [NEW BEST -> {EVAL_MODEL_PATH}]' if is_best else ''}  [training-quality axis]")
+        # One pair per eval, percent, so a plot can be read off while the
+        # run is still going. Unset leaves other sweeps' directories alone.
+        knn_log = os.environ.get("KNN_LOG", "").strip()
+        if knn_log:
+            knn_dir = os.path.dirname(knn_log)
+            if knn_dir:
+                os.makedirs(knn_dir, exist_ok=True)
+            with open(knn_log, "a", encoding="utf-8") as knn_file:
+                knn_file.write(f"({int(server_round)}, {b_acc_knn * 100:.2f})\n")
+                knn_file.flush()
 
         # The 50k feature bank + the 10k x 50k kNN similarity matmul are sizeable
         # GPU allocations that PyTorch's caching allocator otherwise keeps reserved

@@ -1,4 +1,5 @@
 import os
+import sys
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -8,6 +9,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.models.resnet import ResNet, BasicBlock
 from torchvision import datasets, transforms, models
+
+# lives in utils/ but imports the repo-root attacks.py
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from attacks import LokiModule
 
 ORCHESTRA_PROJ_DIM = 512

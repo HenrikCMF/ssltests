@@ -153,6 +153,9 @@ class LokiConfig:
     bias_std: float = 0.5
     device: str = "cpu"
     seed: int = 12345
+    # Discard bins whose mass is at or below this fraction of the busiest bin.
+    # 1e-3 is the historical saver. LOKI_REL_FLOOR=0 keeps every positive mass.
+    rel_floor: float = 1e-3
 
 
 class Loki:
@@ -402,14 +405,24 @@ class Loki:
             aligned with the fc_size-1 difference fragments `reconstruct` returns.
         """
         frags = self.reconstruct(weight_grad, target_cid)
+        counts = self.bias_counts(bias_grad)
+        return frags, counts
+
+    def bias_counts(self, bias_grad: torch.Tensor, rel_floor: Optional[float] = None) -> torch.Tensor:
+        """Per-bin image counts from the bias gradient.
+
+        A bin is negligible when its mass is at or below ``rel_floor`` times the
+        busiest bin (default ``cfg.rel_floor``, historically 1e-3). The count unit
+        is the smallest mass above that line, so empty bins round to 0.
+        """
+        floor = self.cfg.rel_floor if rel_floor is None else rel_floor
         bg = bias_grad.detach().to(self.device)
         mass = bg.abs() if self.cfg.fedavg else (bg[:-1] - bg[1:]).abs()
-        # One image's contribution = the smallest non-negligible bin (measured
-        # relative to the busiest bin, so FP32 noise and empty bins are dropped).
-        unit = mass[mass > mass.max() * 1e-3]
+        if mass.numel() == 0:
+            return mass
+        unit = mass[mass > mass.max() * floor]
         unit = unit.min() if unit.numel() else torch.tensor(1.0, device=self.device)
-        counts = (mass / unit.clamp_min(1e-12)).round()
-        return frags, counts
+        return (mass / unit.clamp_min(1e-12)).round()
 
     def reconstruct_with_fired(
         self, weight_grad: torch.Tensor, target_cid: int

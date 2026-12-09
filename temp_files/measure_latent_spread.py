@@ -2,14 +2,15 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))          # repo root
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))  # moved helpers
 
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms as T
 
-from architectures import ResNet18Projv3
+from utils.architectures import ResNet18Projv3
 from dataloader import CIFAR10BYOLClientData as C
 from result_evaluation import load_encoder
 from server import knn_acc

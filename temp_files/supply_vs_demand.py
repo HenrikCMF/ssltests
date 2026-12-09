@@ -25,7 +25,7 @@ import math
 import os
 import sys
 
-from dp_accounting import noise_std_for_eps
+from utils.dp_accounting import noise_std_for_eps
 
 # --- measured constants (privacy_model.pdf Table 1) ------------------------------- #
 F0 = 2.7            # clean fragments per sample per round = nu*E*P_clean (Link 2, measured)

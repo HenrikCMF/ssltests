@@ -6,6 +6,7 @@ import torch
 import math
 import torch.nn as nn
 import torch.nn.functional as F
+from utils.example_dp import assert_batchnorm_buffers_fixed, lock_batchnorm
 
 # ---- Background model-save infrastructure (client-side I/O overlap) ---------- #
 # torch.save of a client's ~2.25 GB state (the LOKI trap fc1 dominates) blocks the
@@ -103,6 +104,7 @@ class SimpleBYOL:
         total_rounds: int = 100,
         persist_models: bool = False,
         use_async_save: bool = False,
+        example_dp=None,
     ):
         if torch.cuda.is_available():
             device = "cuda"
@@ -151,6 +153,9 @@ class SimpleBYOL:
         # next client's load+train instead of stalling the GPU. See save()/load()
         # and the module-level _SAVE_* helpers.
         self.use_async_save = bool(use_async_save)
+        # Per-example DP-SGD, or None. The non-DP step below is unchanged
+        # when this is None. See example_dp.py.
+        self.example_dp = example_dp
 
         for p in self.target_encoder.parameters():
             p.requires_grad = False
@@ -323,51 +328,79 @@ class SimpleBYOL:
     def train(self, train_loader, epochs: int, server_round: float) -> float:
         self.online_encoder.train()
         self.predictor.train()
+        example_dp = self.example_dp
+        if example_dp is not None:
+            # Parent train() just put every BatchNorm back into train mode.
+            # Lock after that. The target is not switched to train() here, but
+            # a freshly built one starts in train mode, and no_grad does not
+            # stop BatchNorm from refreshing its buffers.
+            lock_batchnorm(self.online_encoder)
+            lock_batchnorm(self.target_encoder)
+            lock_batchnorm(self.predictor)
+            example_dp.attach(self.online_encoder, self.predictor)
         # Optimizer state was parked on CPU by load() (so it didn't occupy GPU during
         # the blend); bring it onto the training device now, before any step().
-        self._optimizer_state_to(self.online_device)
-        total_global_steps  = self.total_rounds * self.local_epochs * self.dataset_len
-        current_global_step = (server_round - 1) * self.local_epochs * self.dataset_len
+        try:
+            self._optimizer_state_to(self.online_device)
+            total_global_steps  = self.total_rounds * self.local_epochs * self.dataset_len
+            current_global_step = (server_round - 1) * self.local_epochs * self.dataset_len
 
-        for _ in range(epochs):
-            total_loss, num_batches = 0.0, 0
-            for batch in train_loader:
-                if isinstance(batch, (list, tuple)) and len(batch) == 2:
-                    x1, x2 = batch
-                elif isinstance(batch, (list, tuple)) and len(batch) == 3:
-                    (x1, x2), _ = batch
-                else:
-                    raise ValueError("Expected batch to be (x1, x2) or ((x1, x2), y).")
+            for _ in range(epochs):
+                total_loss, num_batches = 0.0, 0
+                for batch in train_loader:
+                    if isinstance(batch, (list, tuple)) and len(batch) == 2:
+                        x1, x2 = batch
+                    elif isinstance(batch, (list, tuple)) and len(batch) == 3:
+                        (x1, x2), _ = batch
+                    else:
+                        raise ValueError("Expected batch to be (x1, x2) or ((x1, x2), y).")
 
-                x1 = x1.to(self.online_device, non_blocking=True)
-                x2 = x2.to(self.online_device, non_blocking=True)
-                self.optimizer.zero_grad(set_to_none=True)
+                    x1 = x1.to(self.online_device, non_blocking=True)
+                    x2 = x2.to(self.online_device, non_blocking=True)
+                    self.optimizer.zero_grad(set_to_none=True)
 
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp):
-                    z1_online = self.online_encoder(x1, normalize=False)
-                    z2_online = self.online_encoder(x2, normalize=False)
-                    p1 = self.predictor(z1_online)
-                    p2 = self.predictor(z2_online)
-                    with torch.no_grad():
-                        xt1 = x1.to(self.target_device, non_blocking=True)
-                        xt2 = x2.to(self.target_device, non_blocking=True)
-                        z1_target = self.target_encoder(xt1, normalize=False).detach().to(self.online_device)
-                        z2_target = self.target_encoder(xt2, normalize=False).detach().to(self.online_device)
-                    loss = (self._byol_loss(p1, z2_target) + self._byol_loss(p2, z1_target)).mean()
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                        z1_online = self.online_encoder(x1, normalize=False)
+                        z2_online = self.online_encoder(x2, normalize=False)
+                        p1 = self.predictor(z1_online)
+                        p2 = self.predictor(z2_online)
+                        with torch.no_grad():
+                            xt1 = x1.to(self.target_device, non_blocking=True)
+                            xt2 = x2.to(self.target_device, non_blocking=True)
+                            z1_target = self.target_encoder(xt1, normalize=False).detach().to(self.online_device)
+                            z2_target = self.target_encoder(xt2, normalize=False).detach().to(self.online_device)
+                        # Unreduced [B] loss. The mean is what non-DP backprops,
+                        # and what both paths log. Per-example DP clips ∇ℓ_i of
+                        # this sum, not ∇(ℓ_i / B).
+                        per = self._byol_loss(p1, z2_target) + self._byol_loss(p2, z1_target)
+                        loss = per.mean()
 
-                # bf16 has sufficient dynamic range — no GradScaler needed.
-                loss.backward()
-                self.optimizer.step()
+                    # bf16 has sufficient dynamic range — no GradScaler needed.
+                    # Norm reductions inside example DP run in fp32. Autocast's
+                    # bf16 forward can move those norms by about 1e-3 relative;
+                    # the clip radius is not shrunk for that.
+                    if example_dp is None:
+                        loss.backward()
+                    else:
+                        example_dp.private_backward(per)
+                    self.optimizer.step()
 
-                current_global_step += 1
-                progress = current_global_step / total_global_steps
-                self.set_lr(self.lr * 0.5 * (1 + math.cos(math.pi * progress)))
-                self._update_target()
+                    current_global_step += 1
+                    progress = current_global_step / total_global_steps
+                    self.set_lr(self.lr * 0.5 * (1 + math.cos(math.pi * progress)))
+                    self._update_target()
 
-                total_loss  += loss.item()
-                num_batches += 1
+                    total_loss  += loss.item()
+                    num_batches += 1
 
-        return total_loss / max(1, num_batches)
+            if example_dp is not None:
+                assert_batchnorm_buffers_fixed(self.online_encoder)
+                assert_batchnorm_buffers_fixed(self.target_encoder)
+                assert_batchnorm_buffers_fixed(self.predictor)
+            return total_loss / max(1, num_batches)
+        finally:
+            if example_dp is not None:
+                example_dp.close()
 
     def set_lr(self, lr: float) -> None:
         for g in self.optimizer.param_groups:

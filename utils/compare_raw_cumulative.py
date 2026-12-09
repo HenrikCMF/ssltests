@@ -15,6 +15,7 @@ to them lets a killed run continue from the last finished round.
 import csv
 import glob
 import os
+import sys
 import time
 
 import lpips
@@ -24,6 +25,11 @@ import torch
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+# Run from the repo root (`python utils/compare_raw_cumulative.py`); sys.path[0]
+# is utils/, so add the repo root for reconstruction_test and keep utils/ for the
+# sibling imports below.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import compare_cid0 as C
 import compare_raw_cid0 as RAW

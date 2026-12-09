@@ -12,6 +12,7 @@ inverter's reconstruction score.
 """
 import glob
 import os
+import sys
 import time
 
 import lpips
@@ -19,6 +20,11 @@ import numpy as np
 import torch
 import torch.nn.functional as Fn
 from torchvision.utils import make_grid, save_image
+
+# Run from the repo root (`python utils/compare_raw_cid0.py`); sys.path[0] is
+# utils/, so add the repo root for reconstruction_test and keep utils/ for the
+# sibling imports below.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import compare_cid0 as C
 import regroup_fragments as RG

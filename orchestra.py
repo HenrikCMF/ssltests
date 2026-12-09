@@ -22,7 +22,7 @@ from BYOL import (
     _save_executor,
     _write_snapshot,
 )
-from architectures import ORCHESTRA_PROJ_DIM
+from utils.architectures import ORCHESTRA_PROJ_DIM
 
 
 def sknopp(cZ, lamd=25, max_iters=100):

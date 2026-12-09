@@ -1,3 +1,4 @@
+import math
 import os
 import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -12,11 +13,109 @@ import torch
 import flwr as fl
 from pathlib import Path
 from dataloader import CIFAR10BYOLClientData, CIFAR100BYOLClientData, TinyImageNetBYOLClientData
-from architectures import build_models, ORCHESTRA_PROJ_DIM
+from utils.architectures import build_models, ORCHESTRA_PROJ_DIM
 from BYOL import SimpleBYOL
 from orchestra import SimpleOrchestra, pack_centroids, unpack_centroids
-from dp_accounting import noise_std_for_eps
+from utils.dp_accounting import (
+    noise_multiplier_for_subsampled_gaussian,
+    noise_std_for_eps,
+    subsampled_gaussian_epsilon,
+)
+from utils.example_dp import ExampleDP
 import pickle
+
+# DP_MODE values. "1" stays the client-wise clip+noise mechanism so existing
+# sweeps that export DP_MODE=1 keep that behavior.
+_DP_MODE_ALIASES = {
+    "0": "off",
+    "off": "off",
+    "none": "off",
+    "false": "off",
+    "1": "client",
+    "client": "client",
+    "client-wise": "client",
+    "clientwise": "client",
+    "layer": "layer",
+    "layer-wise": "layer",
+    "layerwise": "layer",
+    "example": "example",
+    "per-example": "example",
+    "perexample": "example",
+    "per_example": "example",
+}
+
+
+def parse_dp_mode(raw) -> str:
+    """Map a DP_MODE string to 'off', 'client', 'layer', or 'example'."""
+    key = str(raw).strip().lower()
+    if key not in _DP_MODE_ALIASES:
+        known = "off/0, client/1, layer, example/per-example"
+        raise ValueError(f"DP_MODE must be one of {known}, got {raw!r}")
+    return _DP_MODE_ALIASES[key]
+
+
+# Last component of a state-dict key that belongs to the module above it.
+# loki.fc1.weight and loki.fc1.bias are one layer, not two.
+_LAYER_LEAVES = frozenset({"weight", "bias", "running_mean", "running_var"})
+
+
+def layer_group_name(key: str) -> str:
+    """Module that owns this tensor. A bare name is its own layer."""
+    parent, dot, leaf = str(key).rpartition(".")
+    if dot and leaf in _LAYER_LEAVES:
+        return parent
+    return str(key)
+
+
+def group_layers(keys: list) -> list:
+    """(layer name, parameter indices) in first-seen order."""
+    order = []
+    groups = {}
+    for i, key in enumerate(keys):
+        name = layer_group_name(key)
+        if name not in groups:
+            groups[name] = []
+            order.append(name)
+        groups[name].append(i)
+    return [(name, groups[name]) for name in order]
+
+
+def layer_noise_std(signal_sq: float, n_coords: int, snr_db: float) -> float:
+    """Per-coordinate Gaussian std that hits a target SNR_obs in expectation.
+
+    SNR_obs = 10 log10(||y||^2 / ||e||^2). With e ~ N(0, sigma^2 I_d),
+    E[||e||^2] = d * sigma^2, so
+        sigma = ||y|| / sqrt(d * 10^(SNR_obs/10)).
+    y and d are the whole layer (every tensor in the module concatenated).
+    A silent layer gets no noise.
+    """
+    if n_coords <= 0 or not (signal_sq > 0.0):
+        return 0.0
+    if not math.isfinite(snr_db):
+        raise ValueError(f"DP_SNR must be a finite number of dB, got {snr_db}")
+    power_ratio = 10.0 ** (snr_db / 10.0)  # ||y||^2 / E[||e||^2]
+    if not math.isfinite(power_ratio) or power_ratio <= 0.0:
+        raise ValueError(
+            f"DP_SNR={snr_db} dB is outside the range this noise scale can represent"
+        )
+    var = signal_sq / (n_coords * power_ratio)
+    if not math.isfinite(var) or var < 0.0:
+        raise ValueError(
+            f"DP_SNR={snr_db} dB produced a non-finite per-coordinate variance"
+        )
+    return math.sqrt(var)
+
+
+def snr_obs_db(signal_sq: float, noise_sq: float) -> float:
+    """SNR_obs = 10 log10(sum ||y_i||^2 / sum ||e_i||^2), in dB.
+
+    The sums are the caller's. This is the scalar ratio of those two energies.
+    """
+    if not (signal_sq > 0.0) or not math.isfinite(signal_sq):
+        return float("nan")
+    if not (noise_sq > 0.0) or not math.isfinite(noise_sq):
+        return float("inf")
+    return 10.0 * math.log10(signal_sq / noise_sq)
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
@@ -122,6 +221,8 @@ class FedClient(fl.client.NumPyClient):
                  dp_delta: float = 1e-5,
                  dp_clip: float = 0.0,
                  dp_calibrate: bool = False,
+                 dp_mode: str | None = None,
+                 dp_snr: float | None = None,
                  use_autoscaler: bool = False,
                  use_compile: bool = False,
                  use_async_save: bool = False,
@@ -141,20 +242,31 @@ class FedClient(fl.client.NumPyClient):
         self.tau          = 0.7
         self.lambda_k     = None
         self.NUM_ROUND    = 0.0
-        # Differential-privacy mode. When True, every client perturbs the model
-        # update it transmits (update = local - global) before sending it (see
-        # _apply_dp): the WHOLE update vector is clipped to dp_clip, then Gaussian
-        # noise calibrated by dp_accounting for dp_eps over total_rounds is added.
-        # The guarantee is CLIENT-level and LOCAL — the client noises its own
-        # update, so it holds against the malicious server itself, which is the
-        # only granularity worth claiming when the aggregator is the adversary.
-        # Sweep dp_eps to trade extraction success against accuracy. Mirrors the
-        # strong_aug defense toggle but acts on the transmitted weights, not the
-        # input views.
-        self.dp                  = bool(dp)
+        # Differential-privacy mode. Two mechanisms, selected by dp_mode:
+        #   client — the WHOLE update vector is clipped to dp_clip, then one
+        #     Gaussian (dp_accounting, dp_eps over total_rounds) is added to
+        #     every coordinate. CLIENT-level and LOCAL: the client noises its
+        #     own update, so the guarantee holds against the malicious server.
+        #   layer  — each module (weight and bias together, not each tensor)
+        #     gets one additive Gaussian. The per-coordinate std is set so
+        #     that layer's expected SNR_obs equals dp_snr (dB). See
+        #     _apply_layer_noise. This scale follows the observed update, so
+        #     it is not an (eps, delta) guarantee.
+        #   example — per-example DP-SGD on every local BYOL step. The
+        #     minibatch is the Poisson lot. BatchNorm stays on fixed buffers.
+        #     One L2 ball clips each example, then the subsampled Gaussian
+        #     mechanism noises the sum. The upload is not noised again.
+        # Passing dp=True with dp_mode left unset keeps the client mechanism.
+        if dp_mode is None:
+            dp_mode = "client" if dp else "off"
+        else:
+            dp_mode = parse_dp_mode(dp_mode)
+        self.dp_mode             = dp_mode
+        self.dp                  = dp_mode != "off"
         self.dp_eps              = float(dp_eps)
         self.dp_delta            = float(dp_delta)
         self.dp_clip             = float(dp_clip)
+        self.dp_snr              = None if dp_snr is None else float(dp_snr)
         # Calibration mode: measure and report the update norms, transmit the
         # update UNCHANGED (no clip, no noise). Exists because DP_CLIP cannot be
         # read off a live eps run — sigma scales with C, so widening C to disable
@@ -166,16 +278,23 @@ class FedClient(fl.client.NumPyClient):
         # data-dependent noise scale would void the guarantee), so it is fixed
         # here from public hyperparameters only.
         self.dp_sigma = 0.0
-        if self.dp and not self.dp_calibrate:
+        if self.dp_mode == "client" and not self.dp_calibrate:
             if self.dp_clip <= 0.0:
                 raise ValueError(
-                    "DP_MODE requires DP_CLIP > 0: with no clip the update "
+                    "DP_MODE=client requires DP_CLIP > 0: with no clip the update "
                     "has unbounded L2 sensitivity and no epsilon exists."
                 )
             self.dp_sigma = noise_std_for_eps(
                 eps=self.dp_eps, delta=self.dp_delta,
                 rounds=self.total_rounds, clip=self.dp_clip,
             )
+        elif self.dp_mode == "layer" and not self.dp_calibrate:
+            if self.dp_snr is None or not math.isfinite(self.dp_snr):
+                raise ValueError(
+                    "DP_MODE=layer requires DP_SNR, the target SNR_obs in dB "
+                    "(10*log10 of signal energy over noise energy). "
+                    "Example: DP_MODE=layer DP_SNR=10"
+                )
         # Fresh RNG per client instance. FedClient is rebuilt every round, so this
         # draws new OS entropy each round — noise must never repeat across rounds.
         self._dp_rng = np.random.default_rng()
@@ -189,6 +308,16 @@ class FedClient(fl.client.NumPyClient):
         # across rounds so the compiled graph never has to be rebuilt. See
         # _build_or_get_models / _MODEL_CACHE and SimpleBYOL.release_gpu.
         self.use_compile = bool(use_compile)
+        self.example_dp = None
+        if self.dp_mode == "example":
+            if ssl_method != "byol":
+                raise ValueError(
+                    "DP_MODE=example applies per-example DP-SGD to the BYOL loss only. "
+                    f"SSL_METHOD={ssl_method!r} is not supported."
+                )
+            # Per-example clipping registers autograd hooks. torch.compile
+            # (dynamic=False, fixed batch) does not keep those hooks.
+            self.use_compile = False
         # Overlap the ~2.25 GB per-client model save with the next client's
         # load+train by writing it on a background thread (trainer.save).
         self.use_async_save = bool(use_async_save)
@@ -235,6 +364,8 @@ class FedClient(fl.client.NumPyClient):
             )
             _DATA_CACHE[cache_key] = data_obj
         self.train_loader, self.val_loader = data_obj.get_loaders()
+        if self.dp_mode == "example":
+            self._setup_example_dp(batch_size)
 
         loki_image_shape = (3, 64, 64) if dataset == "tiny_imagenet" else (3, 32, 32)
         model, ema, predictor = _build_or_get_models(
@@ -281,7 +412,116 @@ class FedClient(fl.client.NumPyClient):
                 total_rounds=total_rounds,
                 persist_models=self.use_compile,
                 use_async_save=self.use_async_save,
+                example_dp=self.example_dp,
             )
+
+    def _setup_example_dp(self, batch_size: int) -> None:
+        """Calibrate z from the full horizon and build the per-step mechanism.
+
+        q and the step count come from this client's loader. Non-IID shards
+        are not all the same size, and drop_last makes the step count
+        floor(N / B). The horizon is total_rounds, not a truncated SIM_ROUNDS:
+        fewer executed rounds spend strictly less than the budget z was built for.
+        """
+        n = len(self.train_loader.dataset)
+        steps_per_epoch = len(self.train_loader)
+        lot = int(self.train_loader.batch_size or batch_size)
+        if n < 1 or steps_per_epoch < 1:
+            raise ValueError(
+                f"DP_MODE=example needs a non-empty loader, got N={n}, "
+                f"steps_per_epoch={steps_per_epoch}"
+            )
+        if lot < 1 or lot > n:
+            raise ValueError(
+                f"DP_MODE=example lot size {lot} does not fit a dataset of {n}"
+            )
+        q = float(lot) / float(n)
+        steps = self.total_rounds * self.local_epochs * steps_per_epoch
+        self.example_n = n
+        self.example_batch = lot
+        self.example_q = q
+        self.example_steps = steps
+        if self.dp_calibrate:
+            self.example_z = 0.0
+            self.example_eps = float("nan")
+            self.example_alpha = float("nan")
+        else:
+            if self.dp_clip <= 0.0:
+                raise ValueError(
+                    "DP_MODE=example requires DP_CLIP > 0: with no clip the "
+                    "per-example gradient has unbounded L2 sensitivity."
+                )
+            announce = (
+                self.cid == 0
+                and not getattr(FedClient._setup_example_dp, "_announced", False)
+            )
+            if announce:
+                print(
+                    f"[DP-EXAMPLE] accounting subsampled Gaussian over {steps} steps "
+                    f"q={q:.6g} eps={self.dp_eps:g} delta={self.dp_delta:g}",
+                    flush=True,
+                )
+            self.example_z = noise_multiplier_for_subsampled_gaussian(
+                self.dp_eps, self.dp_delta, steps, q,
+            )
+            proved, alpha = subsampled_gaussian_epsilon(
+                q, self.example_z, steps, self.dp_delta,
+            )
+            self.example_eps = float(proved)
+            self.example_alpha = float(alpha)
+            if announce:
+                FedClient._setup_example_dp._announced = True
+                noise = self.example_z * self.dp_clip / lot
+                print(
+                    f"[DP-EXAMPLE] q={q:.6g} N={n} batch={lot} steps={steps} "
+                    f"C={self.dp_clip:g} z={self.example_z:.6g} "
+                    f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
+                    f"grad_noise_std={noise:.6g} "
+                    "bn=fixed_0_1 one_clip sensitivity=C",
+                    flush=True,
+                )
+        self.example_dp = ExampleDP(
+            clip=self.dp_clip,
+            noise_multiplier=self.example_z,
+            calibrate=self.dp_calibrate,
+            lot_size=lot,
+        )
+
+    def _log_example_dp(self, stats=None) -> None:
+        """Client-0 line: the composition, and this round's per-example norms."""
+        if stats is None:
+            stats = {
+                "median": float("nan"),
+                "p90": float("nan"),
+                "max": float("nan"),
+                "clip_frac": 0.0,
+                "n": 0,
+            }
+        z = self.example_z
+        clip = self.dp_clip
+        lot = self.example_batch
+        noise = z * clip / lot
+        rnd = int(self.NUM_ROUND)
+        if self.dp_calibrate:
+            print(
+                f"[DP-CAL] r{rnd} example |g| median={stats['median']:.4g} "
+                f"p90={stats['p90']:.4g} max={stats['max']:.4g} n={stats['n']} "
+                f"C={clip:g} would_clip={stats['clip_frac']:.3f} "
+                f"q={self.example_q:.6g} N={self.example_n} steps={self.example_steps} "
+                "(no clip, no noise; not private)",
+                flush=True,
+            )
+            return
+        print(
+            f"[DP-EXAMPLE] r{rnd} q={self.example_q:.6g} N={self.example_n} "
+            f"batch={lot} steps={self.example_steps} C={clip:g} z={z:.6g} "
+            f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
+            f"grad_noise_std={noise:.6g} "
+            f"median={stats['median']:.4g} p90={stats['p90']:.4g} "
+            f"max={stats['max']:.4g} clip_frac={stats['clip_frac']:.3f} "
+            f"n={stats['n']} bn=fixed_0_1 one_clip sensitivity=C",
+            flush=True,
+        )
 
     # ------------------------------------------------------------------ #
     # Flower interface
@@ -339,10 +579,17 @@ class FedClient(fl.client.NumPyClient):
         #from server import log_mem
         #log_mem(f"client {self.cid} fit r{int(self.NUM_ROUND)}")
         out_params = self.trainer.get_parameters()
-        if self.dp:
-            # Privatise the transmitted update (local - global) via the Gaussian
-            # mechanism. `parameters` is the global model this round, aligned
-            # array-for-array with get_parameters() (same encoder+predictor split).
+        if self.dp_mode == "example":
+            # Every client took noised steps. The upload is not a second query.
+            # cid 0 prints the round's per-example norms; the others just drop
+            # the buffer.
+            stats = self.example_dp.consume_stats()
+            if self.cid == 0:
+                self._log_example_dp(stats)
+        elif self.dp:
+            # Perturb the transmitted update (local - global). `parameters` is
+            # the global model this round, aligned array-for-array with
+            # get_parameters() (same encoder+predictor split).
             out_params = self._apply_dp(parameters, out_params)
         metrics = {"train_loss": train_loss, "cid": self.cid}
         if self.ssl_method == "orchestra":
@@ -374,7 +621,41 @@ class FedClient(fl.client.NumPyClient):
     # Differential privacy
     # ------------------------------------------------------------------ #
 
+    def _param_keys(self, n: int) -> list:
+        """State-dict names aligned with get_parameters(), or array[i] fallbacks."""
+        try:
+            keys = self.trainer._sd_float_keys(self.trainer.online_encoder)
+            pred = getattr(self.trainer, "predictor", None)
+            if pred is not None:
+                keys = keys + self.trainer._sd_float_keys(pred)
+        except Exception:
+            keys = None
+        if not keys or len(keys) != n:
+            return [f"array[{i}]" for i in range(n)]
+        return keys
+
     def _apply_dp(self, global_params, local_params):
+        """Perturb the transmitted update. Dispatches on dp_mode.
+
+        Both modes send global + (update + noise), where update = local - global.
+        'client' is the flat clip + one sigma (see below). 'layer' noises each
+        tensor on its own (see _apply_layer_noise).
+        """
+        updates = [l.astype(np.float64) - g.astype(np.float64)
+                   for l, g in zip(local_params, global_params)]
+        total_norm = float(np.sqrt(sum(float(np.sum(u * u)) for u in updates)))
+
+        if self.dp_calibrate:
+            if self.cid == 0:
+                self._report_calibration(updates, total_norm)
+            return local_params
+
+        if self.dp_mode == "layer":
+            return self._apply_layer_noise(updates, global_params)
+
+        return self._apply_client_noise(updates, global_params, total_norm)
+
+    def _apply_client_noise(self, updates, global_params, total_norm):
         """Client-level local DP with a real (eps, delta) guarantee.
 
         The mechanism, in order:
@@ -395,15 +676,6 @@ class FedClient(fl.client.NumPyClient):
         the same factor, acting like a large LR cut. That coupling is a property
         of flat clipping under LOKI, not an accounting error.
         """
-        updates = [l.astype(np.float64) - g.astype(np.float64)
-                   for l, g in zip(local_params, global_params)]
-        total_norm = float(np.sqrt(sum(float(np.sum(u * u)) for u in updates)))
-
-        if self.dp_calibrate:
-            if self.cid == 0:
-                self._report_calibration(updates, total_norm)
-            return local_params
-
         factor = min(1.0, self.dp_clip / total_norm) if total_norm > 0.0 else 1.0
 
         out = []
@@ -450,6 +722,98 @@ class FedClient(fl.client.NumPyClient):
                       f"raise C or lower LOKI_CSF before reading the sweep ***")
         return out
 
+    def _apply_layer_noise(self, updates, global_params):
+        """Per-layer additive Gaussian at a target SNR_obs.
+
+        A layer is one module. loki.fc1.weight and loki.fc1.bias are a single
+        vector y, not two. For that concatenated update draw one
+            e ~ N(0, sigma^2 I),  sigma^2 = ||y||^2 / (d * 10^(SNR/10))
+        and add it to every coordinate of the layer, then send global + y + e.
+        SNR is dp_snr, in dB. In expectation every layer, and the sum over
+        layers, satisfies
+
+            SNR_obs = 10 log10( sum_i ||y_i||^2 / sum_i ||e_i||^2 ).
+
+        sigma tracks that layer's own ||y||, so the trap and the backbone do
+        not share a scale. The scale is data-dependent: this is not an
+        (eps, delta) mechanism. A silent layer is left alone.
+        """
+        keys = self._param_keys(len(updates))
+        snr_db = self.dp_snr
+        out = [None] * len(updates)
+        signal_sq = 0.0
+        noise_sq = 0.0
+        honest_signal = 0.0
+        honest_noise = 0.0
+        trap_rows = []
+        # cid 0 also checks that float32 transmission did not eat y+e.
+        check_cast = self.cid == 0
+        pre_sq = 0.0
+        post_sq = 0.0
+
+        for name, idxs in group_layers(keys):
+            ss = 0.0
+            n_coords = 0
+            for i in idxs:
+                u = updates[i]
+                ss += float(np.sum(u * u))
+                n_coords += int(u.size)
+            sigma = layer_noise_std(ss, n_coords, snr_db)
+            es = 0.0
+            for i in idxs:
+                u = updates[i]
+                g = global_params[i]
+                if sigma > 0.0:
+                    e = self._dp_rng.normal(0.0, sigma, size=u.shape)
+                    es += float(np.sum(e * e))
+                    pre = u + e
+                else:
+                    pre = u
+                g64 = g.astype(np.float64)
+                sent = (g64 + pre).astype(g.dtype)
+                if check_cast:
+                    pre_sq += float(np.sum(pre * pre))
+                    got = sent.astype(np.float64) - g64
+                    post_sq += float(np.sum(got * got))
+                out[i] = sent
+            signal_sq += ss
+            noise_sq += es
+            is_trap = ("loki" in name.lower()) or ("trap" in name.lower())
+            if is_trap:
+                trap_rows.append((name, ss, es, sigma, n_coords, len(idxs)))
+            else:
+                honest_signal += ss
+                honest_noise += es
+
+        if self.cid == 0:
+            realized = snr_obs_db(signal_sq, noise_sq)
+            print(f"r{int(self.NUM_ROUND)} dp(layer): SNR_obs target={snr_db:g} dB  "
+                  f"realized={realized:.4g} dB  |update|={math.sqrt(signal_sq):.4g}  "
+                  f"layers={len(group_layers(keys))}")
+            for name, ss, es, sigma, n, n_tensors in trap_rows:
+                hint = ""
+                if name == "fc1" or name.endswith(".fc1"):
+                    hint = "  (fc1.weight fragment noise std ~= sigma/m_fired)"
+                print(f"r{int(self.NUM_ROUND)} dp(layer): trap {name}  "
+                      f"|y|={math.sqrt(ss):.4g}  sigma={sigma:.4g}  d={n}  "
+                      f"tensors={n_tensors}  snr={snr_obs_db(ss, es):.4g} dB"
+                      f"{hint}")
+            if honest_signal > 0.0:
+                print(f"r{int(self.NUM_ROUND)} dp(layer): honest SNR_obs="
+                      f"{snr_obs_db(honest_signal, honest_noise):.4g} dB  "
+                      f"|y|={math.sqrt(honest_signal):.4g}")
+            pre_n = math.sqrt(pre_sq)
+            post_n = math.sqrt(post_sq)
+            if pre_n > 0.0 and post_n < 0.99 * pre_n:
+                lost = 100.0 * (1.0 - post_n / pre_n)
+                print(f"r{int(self.NUM_ROUND)} dp(layer): *** WARNING float "
+                      f"transmission lost {lost:.1f}% of |y+e| "
+                      f"(realized={post_n:.4g} vs "
+                      f"expected={pre_n:.4g}) -> the noised update "
+                      f"is below the quantum of the stored weights on some "
+                      f"layers. The SNR above is the pre-cast mechanism ***")
+        return out
+
     def _report_calibration(self, updates, total_norm):
         """Report what a flat clip would be bounding, and what it would cost.
 
@@ -462,15 +826,7 @@ class FedClient(fl.client.NumPyClient):
         """
         # Name the arrays: get_parameters() is encoder state-dict floats followed by
         # predictor state-dict floats, so the same key order reproduces the layout.
-        try:
-            keys = self.trainer._sd_float_keys(self.trainer.online_encoder)
-            pred = getattr(self.trainer, "predictor", None)
-            if pred is not None:
-                keys = keys + self.trainer._sd_float_keys(pred)
-        except Exception:
-            keys = [f"array[{i}]" for i in range(len(updates))]
-        if len(keys) != len(updates):
-            keys = [f"array[{i}]" for i in range(len(updates))]
+        keys = self._param_keys(len(updates))
 
         norms = [float(np.sqrt(np.sum(u * u))) for u in updates]
         # The trap tensors live under the encoder's LOKI module; everything else is
@@ -531,5 +887,118 @@ def _state_dict_keys_float(module: torch.nn.Module):
             and "running_mean" not in k and "running_var" not in k]
 
 
+def _check_layer_noise() -> None:
+    """SNR_obs of per-layer Gaussian noise lands on the target."""
+    assert parse_dp_mode("0") == "off"
+    assert parse_dp_mode("1") == "client"
+    assert parse_dp_mode("layer-wise") == "layer"
+    assert parse_dp_mode("example") == "example"
+    assert parse_dp_mode("per-example") == "example"
+    assert parse_dp_mode("perexample") == "example"
+    assert parse_dp_mode("per_example") == "example"
+    try:
+        parse_dp_mode("nope")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("parse_dp_mode accepted an unknown mode")
+    try:
+        parse_dp_mode("2")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("parse_dp_mode mapped '2'")
+
+    rng = np.random.default_rng(0)
+    target = 10.0  # dB; signal energy is 10x noise energy
+    specs = [(200_000, 3.0), (50_000, 1e-3), (80_000, 0.0)]
+    signal_sq = 0.0
+    noise_sq = 0.0
+    for n, scale in specs:
+        y = rng.normal(scale=scale, size=n)
+        ss = float(np.sum(y * y))
+        sigma = layer_noise_std(ss, n, target)
+        if scale == 0.0:
+            assert sigma == 0.0
+            continue
+        e = rng.normal(0.0, sigma, size=n)
+        es = float(np.sum(e * e))
+        got = snr_obs_db(ss, es)
+        assert abs(got - target) < 0.15, f"layer SNR {got} != {target}"
+        signal_sq += ss
+        noise_sq += es
+    pooled = snr_obs_db(signal_sq, noise_sq)
+    assert abs(pooled - target) < 0.15, f"pooled SNR_obs {pooled} != {target}"
+
+    # -10 dB: noise energy is 10x the signal energy.
+    y = rng.normal(size=200_000)
+    ss = float(np.sum(y * y))
+    sigma = layer_noise_std(ss, y.size, -10.0)
+    e = rng.normal(0.0, sigma, size=y.shape)
+    got = snr_obs_db(ss, float(np.sum(e * e)))
+    assert abs(got - (-10.0)) < 0.15, f"negative SNR {got}"
+    assert layer_noise_std(0.0, 10, 10.0) == 0.0
+    assert layer_group_name("loki.fc1.weight") == "loki.fc1"
+    assert layer_group_name("loki.fc1.bias") == "loki.fc1"
+    assert layer_group_name("net.bn1.running_mean") == "net.bn1"
+    assert layer_group_name("net.layer1.0.conv1.weight") == "net.layer1.0.conv1"
+    assert group_layers(
+        ["loki.fc1.weight", "net.conv1.weight", "loki.fc1.bias"]
+    ) == [("loki.fc1", [0, 2]), ("net.conv1", [1])]
+
+    # Weight and bias of fc1 are one layer, so they share one sigma taken from
+    # the concatenated update. The bias signal is tiny; per-weight noise would
+    # have left it near the target SNR, per-layer noise drowns it.
+    class _Keys:
+        online_encoder = None
+        predictor = None
+
+        @staticmethod
+        def _sd_float_keys(_module):
+            return ["loki.fc1.weight", "loki.fc1.bias", "net.conv1.weight"]
+
+    bare = FedClient.__new__(FedClient)
+    bare.dp_mode = "layer"
+    bare.dp_calibrate = False
+    bare.dp_snr = target
+    bare.cid = 0
+    bare.NUM_ROUND = 2.0
+    bare._dp_rng = np.random.default_rng(2)
+    bare.trainer = _Keys()
+    g_w = np.zeros((2000, 32), dtype=np.float32)
+    g_b = np.zeros((2000,), dtype=np.float32)
+    g_c = np.zeros((8000,), dtype=np.float32)
+    y_w = rng.normal(scale=50.0, size=g_w.shape).astype(np.float32)
+    y_b = rng.normal(scale=1e-4, size=g_b.shape).astype(np.float32)
+    y_c = rng.normal(scale=1e-2, size=g_c.shape).astype(np.float32)
+    sent = bare._apply_dp([g_w, g_b, g_c], [y_w, y_b, y_c])
+
+    def _err(sent_a, g, y):
+        return sent_a.astype(np.float64) - (g.astype(np.float64) + y.astype(np.float64))
+
+    e_w, e_b, e_c = _err(sent[0], g_w, y_w), _err(sent[1], g_b, y_b), _err(sent[2], g_c, y_c)
+    y_w64, y_b64, y_c64 = y_w.astype(np.float64), y_b.astype(np.float64), y_c.astype(np.float64)
+    fc1 = snr_obs_db(
+        float(np.sum(y_w64 * y_w64) + np.sum(y_b64 * y_b64)),
+        float(np.sum(e_w * e_w) + np.sum(e_b * e_b)),
+    )
+    conv = snr_obs_db(float(np.sum(y_c64 * y_c64)), float(np.sum(e_c * e_c)))
+    bias = snr_obs_db(float(np.sum(y_b64 * y_b64)), float(np.sum(e_b * e_b)))
+    assert abs(fc1 - target) < 0.25, f"fc1 layer SNR {fc1}"
+    assert abs(conv - target) < 0.25, f"conv layer SNR {conv}"
+    assert bias < -20.0, f"bias kept its own SNR {bias}; weight and bias were split"
+    sw, sb = float(e_w.std()), float(e_b.std())
+    assert abs(sw - sb) / sw < 0.2, f"weight std {sw} and bias std {sb} differ"
+    assert sent[0].dtype == np.float32 and sent[0].shape == g_w.shape
+    try:
+        FedClient(cid=0, num_partitions=1, local_epochs=1, batch_size=8,
+                  total_rounds=1, embedding_size=8, dp_mode="layer")
+    except ValueError as err:
+        assert "DP_SNR" in str(err), err
+    else:
+        raise AssertionError("DP_MODE=layer without DP_SNR was accepted")
+    print("layer noise: self-checks passed")
+
+
 if __name__ == "__main__":
-    pass
+    _check_layer_noise()

@@ -16,7 +16,7 @@ CLU="clusters_${ARM}"
 REC="recons_${ARM}"
 
 echo "########## REGROUP ${ARM} (${FRAGS}) K_NN=${K_NN:-99} ##########"
-SIGN_CANON=0 FRAG_DIR="${FRAGS}" OUT_DIR="${CLU}" python -u regroup_fragments.py
+SIGN_CANON=0 FRAG_DIR="${FRAGS}" OUT_DIR="${CLU}" python -u utils/regroup_fragments.py
 
 echo "########## INFER ${ARM} (MIN_VIEWS=${MV}) ##########"
 FRAG_DIR="${CLU}" MIN_VIEWS="${MV}" RECON_SUBDIR="${REC}" python -u infer_fragments.py \

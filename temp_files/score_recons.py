@@ -30,6 +30,10 @@ import torch
 import torch.nn.functional as Fn
 from PIL import Image
 
+# compare_cid0 lives in utils/ now (run from the repo root)
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "utils"))
+
 import compare_cid0 as C
 import reconstruction_test as R
 

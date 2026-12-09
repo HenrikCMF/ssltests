@@ -19,16 +19,22 @@ Run:  python result_evaluation.py --dataset cifar10
       python result_evaluation.py --dataset tiny_imagenet
 """
 import argparse
+import os
+import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from architectures import ResNet18Projv3
+# Run from the repo root (`python utils/result_evaluation.py`), so this file's
+# directory is sys.path[0]; the repo root has to be added for dataloader/utils.*.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from utils.architectures import ResNet18Projv3
 from dataloader import CIFAR10BYOLClientData, CIFAR100BYOLClientData, TinyImageNetBYOLClientData
 
 EMBEDDING_SIZE = 2048          # must match training (FedEMA_run.py)
-CKPT = "eval_model_csf_1e5.pth"
+CKPT = "eval_model.pth"
 
 # dataset -> (loader class, paper linear-eval baseline string or None)
 DATASETS = {

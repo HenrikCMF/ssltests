@@ -22,6 +22,7 @@ Use as an object::
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -205,15 +206,29 @@ class RandomAggregator:
         return mu
 
 
+def client_scale(n_clients: int) -> float:
+    """``w = 2/sqrt(K-1)`` in ``y = μ + w z σ``.
+
+    At K=5 this is exactly 1, so the draw matches the unscaled aggregator.
+    A single nonzero client value ``x`` (the others zero) then opens as
+    ``(x/K)(1+2z)`` at every K, the same per-coordinate field the K=5
+    defense was measured with.
+    """
+    if n_clients < 2:
+        return 1.0
+    return 2.0 / math.sqrt(n_clients - 1)
+
+
 class DistributionAggregator(RandomAggregator):
     """Draw each coordinate from a Gaussian trimmed at both tails.
 
     The K client values at one coordinate are the samples of that weight.
     Their mean and variance (divisor K) define a Gaussian. The aggregate is
-    one draw from that Gaussian with probability ``tail`` removed from each
-    side, so the default 0.25 keeps the middle 50%. Every value inside the
-    band can occur. Matching client values have variance 0 and the draw
-    equals them.
+    one draw ``y = μ + w z σ`` from that Gaussian with probability ``tail``
+    removed from each side. The default tail 0.35 keeps z inside about
+    ±0.385. ``w = 2/sqrt(K-1)`` when ``scale_clients`` is set, and 1
+    otherwise. Matching client values have variance 0 and the draw equals
+    them.
 
     Same chunked CPU layout ``(n, K)`` as the other reducers: one mean, one
     variance, and a vectorized inverse CDF. No sort.
@@ -225,6 +240,7 @@ class DistributionAggregator(RandomAggregator):
         seed: Optional[int] = None,
         tail: float = 0.35,#0.25,
         chunk_elems: int = _CHUNK,
+        scale_clients: bool = True,
     ) -> None:
         if not 0.0 < float(tail) < 0.5:
             raise ValueError(f"tail must be in (0, 0.5), got {tail}")
@@ -240,6 +256,7 @@ class DistributionAggregator(RandomAggregator):
         )
         self.methods = ("distribution",)
         self.tail = float(tail)
+        self.scale_clients = bool(scale_clients)
         self.last_method = "distribution"
 
     def __call__(self, results: ClientResults) -> List[np.ndarray]:
@@ -253,6 +270,7 @@ class DistributionAggregator(RandomAggregator):
     def __repr__(self) -> str:
         return (
             f"DistributionAggregator(tail={self.tail}, "
+            f"scale_clients={self.scale_clients}, "
             f"chunk_elems={self.chunk_elems})"
         )
 
@@ -265,4 +283,12 @@ class DistributionAggregator(RandomAggregator):
         u = torch.from_numpy(self._rng.random(int(sigma.shape[0])).astype(np.float32))
         u.mul_(1.0 - 2.0 * self.tail).add_(self.tail)
         z = torch.erfinv(u.mul(2.0).sub_(1.0)).mul_(_SQRT2)
-        return mu.squeeze(-1) + sigma * z
+        # K=5 => w=1 exactly, and this product is the previous draw.
+        # Skip the multiply there so the bits do not move.
+        y = mu.squeeze(-1) + sigma * z
+        if not self.scale_clients:
+            return y
+        w = client_scale(int(stacked.shape[-1]))
+        if w == 1.0:
+            return y
+        return mu.squeeze(-1) + (sigma * z) * w

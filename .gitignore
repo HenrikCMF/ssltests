@@ -1,6 +1,11 @@
 __pycache__/
 .vscode/
 dp_sweep_out/
+temp_files/
+sweep/
+old_files/
+logs/
+articles/
 data/*.tar.gz
 data/*.zip
 data/cifar-100-python/
@@ -17,3 +22,4 @@ data/tiny-imagenet-200/
 *.mat
 *.pdf
 *.tex
+*.env

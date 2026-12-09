@@ -22,6 +22,7 @@ in reconstruction_out/cluster_recons we:
 """
 import glob
 import os
+import sys
 
 import lpips
 import numpy as np
@@ -30,6 +31,10 @@ import torch.nn.functional as Fn
 import torchvision
 from PIL import Image
 from torchvision.utils import make_grid, save_image
+
+# Run from the repo root (`python utils/compare_cid0.py`); sys.path[0] is utils/,
+# so add the repo root for reconstruction_test and the utils.* siblings below.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import reconstruction_test as R
 
@@ -44,9 +49,11 @@ DATA_DIR    = R.DATA_DIR
 # DATA_FRACTION, SEED) -- keep these identical to FedEMA_run.py so the ground truth
 # we recover is bit-for-bit the images that client actually trained on.
 DATASET     = os.environ.get("DATASET", "cifar10")
-NUM_CLIENTS = 5
+NUM_CLIENTS = int(os.environ.get("NUM_CLIENTS", "5"))
 # classes_per_client (FedEMA_run.py CLASSES_PER_CLIENT) -- per-dataset default.
-CLS_PER     = {"tiny_imagenet": 40, "cifar100": 20}.get(DATASET, 2)
+# CLASSES_PER_CLIENT overrides it. 10 on CIFAR-10 is the IID split.
+_CLS_DEFAULT = {"tiny_imagenet": 40, "cifar100": 20}.get(DATASET, 2)
+CLS_PER     = int(os.environ.get("CLASSES_PER_CLIENT", str(_CLS_DEFAULT)))
 DATA_FRACTION = 1     # per-class fraction kept (FedEMA_run.py DATASET_FRACTION); 1.0 = full
 SEED        = 12345
 TARGET_CID  = 0
@@ -119,13 +126,25 @@ def load_dataset():
 
 
 def client_indices(targets, cid):
-    """Recover the exact train indices held by `cid`, replicating the shard method in
-    dataloader.{CIFAR10,TinyImageNet}BYOLClientData._partition_indices (identical logic
-    for both). `targets` must already be the DATA_FRACTION subset from load_dataset, so
-    the returned indices line up with the data tensor's row order. num_classes is read
-    off `targets`, so this adapts to CIFAR (10) and TinyImageNet (200) automatically."""
+    """Recover the exact train indices held by `cid`.
+
+    Non-IID follows dataloader._shard_partition's shard assignment. The
+    per-client shuffle there does not change membership, so it is omitted.
+    IID (classes_per_client >= the number of classes) follows the same
+    torch.randperm split: Generator.manual_seed(SEED), then a contiguous
+    slice of that permutation. `targets` must already be the DATA_FRACTION
+    subset from load_dataset.
+    """
     labels = np.asarray(targets)
     num_classes = len(np.unique(labels))
+    n = int(labels.shape[0])
+    if CLS_PER >= num_classes:
+        gen = torch.Generator().manual_seed(SEED)
+        perm = torch.randperm(n, generator=gen)
+        shard = n // NUM_CLIENTS
+        start = cid * shard
+        end = n if cid >= NUM_CLIENTS - 1 else (cid + 1) * shard
+        return perm[start:end].numpy()
     shards_per_class = int(np.ceil(NUM_CLIENTS * CLS_PER / num_classes))
     all_shards, rng = [], np.random.default_rng(SEED)
     for cls in range(num_classes):
