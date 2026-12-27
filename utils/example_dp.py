@@ -10,17 +10,16 @@ under DP: it has no batch statistics, so the clip does not depend on a public
 reference set. A public-reference BatchNorm path remains available when a
 fixed public block is prepended to every lot.
 
-Each example's backbone+predictor gradient is clipped to radius C. When a
-LOKI trap is present its gradient is clipped independently to radius C_trap,
-so a CSF-scaled trap cannot consume the backbone clip. The clipped backbone
-sum has sensitivity C and the clipped trap sum has sensitivity C_trap. Each
-group is noised with its own Gaussian, and the two releases compose.
+Each trainable leaf module is one layer. For every example, that layer's
+gradient is clipped to the same radius C. A high-norm layer therefore cannot
+rescale any other layer. The clipped sum of one layer has L2 sensitivity C
+(add or remove one example). Each layer sum is noised by N(0, (z C)^2 I),
+and the layer releases compose.
 
-Noise multiplier z means a group sum is noised by N(0, (z C_group)^2 I).
 Dividing by the expected lot size is post-processing, so the optimizer
-gradient has per-coordinate std z*C_group/L. Momentum and the EMA target
-only see these already-noised steps. There is no second noise on the
-uploaded round delta.
+gradient has per-coordinate std z*C/L. Momentum and the EMA target only see
+these already-noised steps. There is no second noise on the uploaded round
+delta. The clip never inspects module names or special-cases any submodule.
 
 Ghost clipping (Goodfellow; Bu et al.) computes ||∇ℓ_i|| without forming the
 per-example gradient. Both BYOL views share the weights, so the norm is
@@ -52,15 +51,28 @@ def _drop_module_hooks(module: nn.Module) -> None:
         delattr(module, "_example_dp_hook_handles")
 
 
-class ExampleDP:
-    """Per-example clip and subsampled-Gaussian noise for a BYOL step.
+def count_clip_layers(*roots: nn.Module) -> int:
+    """Number of trainable leaf modules clipped by ExampleDP."""
+    seen = set()
+    n = 0
+    for root in roots:
+        for sub in root.modules():
+            if id(sub) in seen or not isinstance(sub, _LEAF_TYPES):
+                continue
+            if any(p.requires_grad for p in sub.parameters(recurse=False)):
+                seen.add(id(sub))
+                n += 1
+    return n
 
-    `clip` is the L2 radius C of the backbone+predictor part of ∇ℓ_i, where
-    ℓ_i is the unreduced per-example loss (both views), not ∇(ℓ_i / B).
-    `clip_trap`, when set, is the independent radius of the LOKI-trap part of
-    the same gradient. `noise_multiplier` is z in N(0, (z C_group)^2 I) on
-    each group's sum of clipped gradients. `calibrate=True` records the norms
-    and takes an ordinary mean backward: no clip, no noise, not private.
+
+class ExampleDP:
+    """Per-example, per-layer clip and subsampled-Gaussian noise for a BYOL step.
+
+    `clip` is the L2 radius C of each layer's ∇ℓ_i, where ℓ_i is the
+    unreduced per-example loss (both views), not ∇(ℓ_i / B). Every layer
+    uses that same C. `noise_multiplier` is z in N(0, (z C)^2 I) on each
+    layer's sum of clipped gradients. `calibrate=True` records the norms and
+    takes an ordinary mean backward: no clip, no noise, not private.
     `lot_size` is the expected Poisson lot L used to average the noised sum.
     `generator`, when set, must live on the same device as the parameters.
     """
@@ -73,7 +85,6 @@ class ExampleDP:
         generator: torch.Generator | None = None,
         lot_size: int | None = None,
         public_prefix: int = 0,
-        clip_trap: float | None = None,
         poisson: bool = False,
         sample_rate: float | None = None,
     ):
@@ -82,7 +93,6 @@ class ExampleDP:
         self.calibrate = bool(calibrate)
         self.generator = generator
         self.lot_size = None if lot_size is None else int(lot_size)
-        self.clip_trap = None if clip_trap is None else float(clip_trap)
         self.poisson = bool(poisson)
         self.sample_rate = None if sample_rate is None else float(sample_rate)
         # Davody et al. (arXiv:2006.10919): the forward batch carries `public_prefix`
@@ -95,8 +105,6 @@ class ExampleDP:
             raise ValueError(f"public_prefix must be >= 0, got {self.public_prefix}")
         if not self.calibrate and self.clip <= 0.0:
             raise ValueError(f"clip C must be > 0, got {self.clip}")
-        if self.clip_trap is not None and self.clip_trap <= 0.0:
-            raise ValueError(f"trap clip C must be > 0, got {self.clip_trap}")
         if self.z < 0.0:
             raise ValueError(f"noise multiplier must be >= 0, got {self.z}")
         if self.poisson:
@@ -112,22 +120,20 @@ class ExampleDP:
         self._handles: list = []
         self._captured: dict = {}
         self._params: list[torch.nn.Parameter] = []
-        self._trap_param_ids: set[int] = set()
-        self._trap_leaf_ids: set[int] = set()
         self._norm_log: list[torch.Tensor] = []
-        self._trap_norm_log: list[torch.Tensor] = []
+        self._layer_norm_log: list[torch.Tensor] = []
         self._paths: list[str] = []
         self._recording = False
         self.last_norms: torch.Tensor | None = None
-        self.last_trap_norms: torch.Tensor | None = None
+        self.last_layer_norms: torch.Tensor | None = None
+        self.n_layers = 0
 
-    def attach(self, *roots: nn.Module, trap_module: nn.Module | None = None) -> None:
+    def attach(self, *roots: nn.Module) -> None:
         """Hook every trainable Conv, Linear, BatchNorm, and GroupNorm under `roots`.
 
         Call this before the forward. The target network is not a root: it
         does not require grad. A second attach drops the previous hooks, so a
-        cached module is not double-counted. `trap_module`, when set, is the
-        LOKI submodule whose parameters use `clip_trap`.
+        cached module is not double-counted.
         """
         if not roots:
             raise ValueError("attach() needs the modules whose parameters are clipped")
@@ -142,14 +148,6 @@ class ExampleDP:
                     self._params.append(p)
             for sub in root.modules():
                 _drop_module_hooks(sub)
-        trap_ids = set()
-        if trap_module is not None:
-            if self.clip_trap is None and not self.calibrate:
-                raise ValueError("trap_module requires clip_trap")
-            for p in trap_module.parameters():
-                if p.requires_grad:
-                    trap_ids.add(id(p))
-                    self._trap_param_ids.add(id(p))
         self._leaves = []
         self._captured = {}
         for root in roots:
@@ -167,8 +165,7 @@ class ExampleDP:
                     continue
                 self._hook_leaf(sub)
                 self._leaves.append(sub)
-                if any(id(p) in trap_ids for p in local):
-                    self._trap_leaf_ids.add(id(sub))
+        self.n_layers = len(self._leaves)
         owned = set()
         for leaf in self._leaves:
             for p in leaf.parameters(recurse=False):
@@ -197,18 +194,18 @@ class ExampleDP:
         self._leaves.clear()
         self._captured.clear()
         self._params.clear()
-        self._trap_param_ids.clear()
-        self._trap_leaf_ids.clear()
         self._roots.clear()
         self._attached = False
         self._recording = False
+        self.n_layers = 0
 
     def private_backward(self, per_example_loss: torch.Tensor) -> torch.Tensor:
         """Clip, average, and noise `per_example_loss` of shape [B].
 
-        The first backward only reads per-example norms. The parameter
-        gradient left for the optimizer is the noised average of the clipped
-        gradients. Returns the backbone per-example L2 norms.
+        One backward captures activations and output gradients. Per-layer
+        norms and the clipped summed gradients are formed from those tensors.
+        The parameter gradient left for the optimizer is the noised average
+        of the clipped gradients. Returns the full per-example L2 norms.
         """
         if not self._attached:
             raise RuntimeError("ExampleDP.attach() must run before private_backward")
@@ -231,20 +228,22 @@ class ExampleDP:
                     "example DP saw no per-example activations. "
                     "attach() has to run before the forward that produced this loss."
                 )
-            norms, trap_norms = self._norms_from_captured(batch, per_example_loss.device)
+            norms, layer_norms = self._norms_from_captured(batch, per_example_loss.device)
             self.last_norms = norms.detach()
-            self.last_trap_norms = None if trap_norms is None else trap_norms.detach()
+            self.last_layer_norms = layer_norms.detach()
             self._norm_log.append(norms.detach().float().cpu())
-            if trap_norms is not None:
-                self._trap_norm_log.append(trap_norms.detach().float().cpu())
-            for key in self._captured:
-                self._captured[key].clear()
-            self._zero_grads()
+            self._layer_norm_log.append(layer_norms.detach().float().cpu())
             self._recording = False
             if self.calibrate:
+                for key in self._captured:
+                    self._captured[key].clear()
+                self._zero_grads()
                 per_example_loss.mean().backward()
                 return norms
-            self._clipped_backward(per_example_loss, norms, trap_norms)
+            self._zero_grads()
+            self._write_clipped_grads(batch, layer_norms)
+            for key in self._captured:
+                self._captured[key].clear()
             self._average_and_noise()
             return norms
         finally:
@@ -260,63 +259,33 @@ class ExampleDP:
             "max": float("nan"),
             "clip_frac": 0.0,
             "n": 0,
-            "trap_median": float("nan"),
-            "trap_p90": float("nan"),
-            "trap_max": float("nan"),
+            "layer_median": float("nan"),
+            "layer_p90": float("nan"),
+            "layer_max": float("nan"),
         }
         if not self._norm_log:
-            self._trap_norm_log.clear()
+            self._layer_norm_log.clear()
             return empty
         norms = torch.cat(self._norm_log)
         self._norm_log.clear()
-        clip_frac = float((norms > self.clip).float().mean())
         stats = {
             "median": float(torch.quantile(norms, 0.5)),
             "p90": float(torch.quantile(norms, 0.9)),
             "max": float(norms.max()),
-            "clip_frac": clip_frac,
+            "clip_frac": 0.0,
             "n": int(norms.numel()),
-            "trap_median": float("nan"),
-            "trap_p90": float("nan"),
-            "trap_max": float("nan"),
+            "layer_median": float("nan"),
+            "layer_p90": float("nan"),
+            "layer_max": float("nan"),
         }
-        if self._trap_norm_log:
-            trap = torch.cat(self._trap_norm_log)
-            stats["trap_median"] = float(torch.quantile(trap, 0.5))
-            stats["trap_p90"] = float(torch.quantile(trap, 0.9))
-            stats["trap_max"] = float(trap.max())
-        self._trap_norm_log.clear()
+        if self._layer_norm_log:
+            layers = torch.cat(self._layer_norm_log)
+            stats["clip_frac"] = float((layers > self.clip).float().mean())
+            stats["layer_median"] = float(torch.quantile(layers, 0.5))
+            stats["layer_p90"] = float(torch.quantile(layers, 0.9))
+            stats["layer_max"] = float(layers.max())
+        self._layer_norm_log.clear()
         return stats
-
-    def _clip_one(self, norms: torch.Tensor, clip: float) -> torch.Tensor:
-        return (clip / norms.clamp_min(1e-12)).clamp(max=1).detach()
-
-    def _clipped_backward(
-        self,
-        per_example_loss: torch.Tensor,
-        norms: torch.Tensor,
-        trap_norms: torch.Tensor | None,
-    ) -> None:
-        if trap_norms is None or self.clip_trap is None:
-            coef = self._clip_one(norms, self.clip)
-            (per_example_loss * coef).sum().backward()
-            return
-        # Independent group clips need two backwards: one loss coefficient
-        # cannot scale backbone and trap parameters by different factors.
-        coef_bb = self._clip_one(norms, self.clip)
-        coef_tr = self._clip_one(trap_norms, self.clip_trap)
-        (per_example_loss * coef_bb).sum().backward(retain_graph=True)
-        saved = []
-        for p in self._params:
-            if id(p) in self._trap_param_ids or p.grad is None:
-                saved.append(None)
-            else:
-                saved.append(p.grad.detach().clone())
-        self._zero_grads()
-        (per_example_loss * coef_tr).sum().backward()
-        for p, grad in zip(self._params, saved):
-            if id(p) not in self._trap_param_ids:
-                p.grad = grad
 
     def _hook_leaf(self, module: nn.Module) -> None:
         module_id = id(module)
@@ -385,34 +354,53 @@ class ExampleDP:
             out.append((act[p:p + batch], grad[p:p + batch]))
         return out
 
+    def _layer_norm_sq(self, module: nn.Module, pairs, batch: int) -> torch.Tensor:
+        if isinstance(module, nn.Linear):
+            return self._linear_norm_sq(module, pairs, batch)
+        if isinstance(module, nn.Conv2d):
+            return self._conv_norm_sq(module, pairs, batch)
+        if isinstance(module, _BN_TYPES):
+            return self._bn_norm_sq(module, pairs, batch)
+        if isinstance(module, nn.GroupNorm):
+            return self._gn_norm_sq(module, pairs, batch)
+        raise RuntimeError(f"no per-example norm for {type(module).__name__}")
+
     def _norms_from_captured(
         self, batch: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        backbone_sq = torch.zeros(batch, device=device, dtype=torch.float32)
-        trap_sq = torch.zeros(batch, device=device, dtype=torch.float32)
-        saw_trap = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        full_sq = torch.zeros(batch, device=device, dtype=torch.float32)
+        layer_norms = []
         for module in self._leaves:
             pairs = self._strip_public(self._captured.get(id(module)) or [], batch)
             if not pairs:
+                layer_norms.append(torch.zeros(batch, device=device, dtype=torch.float32))
                 continue
+            part = self._layer_norm_sq(module, pairs, batch)
+            full_sq = full_sq + part
+            layer_norms.append(torch.sqrt(part.clamp_min(0)))
+        return torch.sqrt(full_sq.clamp_min(0)), torch.stack(layer_norms, dim=1)
+
+    def _write_clipped_grads(self, batch: int, layer_norms: torch.Tensor) -> None:
+        for index, module in enumerate(self._leaves):
+            pairs = self._strip_public(self._captured.get(id(module)) or [], batch)
+            if not pairs:
+                continue
+            coef = (self.clip / layer_norms[:, index].clamp_min(1e-12)).clamp(max=1)
             if isinstance(module, nn.Linear):
-                part = self._linear_norm_sq(module, pairs, batch)
+                self._linear_clipped_grad(module, pairs, batch, coef)
             elif isinstance(module, nn.Conv2d):
-                part = self._conv_norm_sq(module, pairs, batch)
+                self._conv_clipped_grad(module, pairs, batch, coef)
             elif isinstance(module, _BN_TYPES):
-                part = self._bn_norm_sq(module, pairs, batch)
+                self._bn_clipped_grad(module, pairs, batch, coef)
             elif isinstance(module, nn.GroupNorm):
-                part = self._gn_norm_sq(module, pairs, batch)
+                self._gn_clipped_grad(module, pairs, batch, coef)
             else:
-                raise RuntimeError(f"no per-example norm for {type(module).__name__}")
-            if id(module) in self._trap_leaf_ids:
-                trap_sq = trap_sq + part
-                saw_trap = True
-            else:
-                backbone_sq = backbone_sq + part
-        backbone = torch.sqrt(backbone_sq.clamp_min(0))
-        trap = torch.sqrt(trap_sq.clamp_min(0)) if saw_trap else None
-        return backbone, trap
+                raise RuntimeError(f"no clipped gradient for {type(module).__name__}")
+
+    def _assign_grad(self, param: torch.nn.Parameter | None, value: torch.Tensor) -> None:
+        if param is None or not param.requires_grad:
+            return
+        param.grad = value.reshape_as(param).to(dtype=param.dtype)
 
     def _check_batch(self, tensor: torch.Tensor, batch: int, what: str) -> None:
         if tensor.shape[0] != batch:
@@ -591,18 +579,116 @@ class ExampleDP:
         self._paths.append("gn")
         return norm_sq
 
+    def _linear_clipped_grad(self, module: nn.Linear, pairs, batch: int, coef: torch.Tensor) -> None:
+        weight_acc = None
+        bias_acc = None
+        for x, grad in pairs:
+            self._check_batch(x, batch, "linear input")
+            self._check_batch(grad, batch, "linear grad")
+            x = x.reshape(batch, -1, x.shape[-1])
+            grad = grad.reshape(batch, -1, grad.shape[-1]) * coef[:, None, None]
+            if module.weight is not None and module.weight.requires_grad:
+                part = torch.einsum("bto,bti->oi", grad, x)
+                weight_acc = part if weight_acc is None else weight_acc + part
+            if module.bias is not None and module.bias.requires_grad:
+                part = grad.sum(dim=(0, 1))
+                bias_acc = part if bias_acc is None else bias_acc + part
+        self._assign_grad(module.weight, weight_acc)
+        self._assign_grad(module.bias, bias_acc)
+
+    def _conv_clipped_grad(self, module: nn.Conv2d, pairs, batch: int, coef: torch.Tensor) -> None:
+        weight_acc = None
+        bias_acc = None
+        for x, grad in pairs:
+            self._check_batch(x, batch, "conv input")
+            self._check_batch(grad, batch, "conv grad")
+            unf = F.unfold(
+                x,
+                kernel_size=module.kernel_size,
+                dilation=module.dilation,
+                padding=module.padding,
+                stride=module.stride,
+            )
+            grad_flat = grad.reshape(batch, grad.shape[1], -1) * coef[:, None, None]
+            if module.weight is not None and module.weight.requires_grad:
+                part = torch.einsum("bot,bkt->ok", grad_flat, unf)
+                weight_acc = part if weight_acc is None else weight_acc + part
+            if module.bias is not None and module.bias.requires_grad:
+                part = grad_flat.sum(dim=(0, 2))
+                bias_acc = part if bias_acc is None else bias_acc + part
+        self._assign_grad(module.weight, weight_acc)
+        self._assign_grad(module.bias, bias_acc)
+
+    def _bn_clipped_grad(self, module: nn.Module, pairs, batch: int, coef: torch.Tensor) -> None:
+        if module.running_mean is None or module.running_var is None:
+            raise RuntimeError("BatchNorm has no running buffers")
+        mean = module.running_mean.detach().float()
+        inv_std = torch.rsqrt(module.running_var.detach().float() + float(module.eps))
+        weight_acc = None
+        bias_acc = None
+        for x, grad in pairs:
+            self._check_batch(x, batch, "bn input")
+            x = x.float()
+            grad = grad.float()
+            if isinstance(module, nn.BatchNorm2d):
+                shape = (1, -1, 1, 1)
+                reduce = (2, 3)
+            elif x.dim() == 2:
+                shape = (1, -1)
+                reduce = None
+            else:
+                shape = (1, -1, 1)
+                reduce = (2,)
+            xhat = (x - mean.view(shape)) * inv_std.view(shape)
+            dw = grad * xhat
+            db = grad
+            if reduce is not None:
+                dw = dw.sum(dim=reduce)
+                db = db.sum(dim=reduce)
+            dw = dw * coef[:, None]
+            db = db * coef[:, None]
+            weight_acc = dw.sum(dim=0) if weight_acc is None else weight_acc + dw.sum(dim=0)
+            bias_acc = db.sum(dim=0) if bias_acc is None else bias_acc + db.sum(dim=0)
+        self._assign_grad(module.weight, weight_acc)
+        self._assign_grad(module.bias, bias_acc)
+
+    def _gn_clipped_grad(self, module: nn.GroupNorm, pairs, batch: int, coef: torch.Tensor) -> None:
+        groups = int(module.num_groups)
+        eps = float(module.eps)
+        weight_acc = None
+        bias_acc = None
+        for x, grad in pairs:
+            self._check_batch(x, batch, "gn input")
+            x = x.float()
+            grad = grad.float()
+            grouped = x.reshape(batch, groups, -1)
+            mean = grouped.mean(dim=2, keepdim=True)
+            var = grouped.var(dim=2, keepdim=True, unbiased=False)
+            xhat = ((grouped - mean) * torch.rsqrt(var + eps)).reshape_as(x)
+            dw = grad * xhat
+            db = grad
+            if x.dim() > 2:
+                reduce = tuple(range(2, x.dim()))
+                dw = dw.sum(dim=reduce)
+                db = db.sum(dim=reduce)
+            dw = dw * coef[:, None]
+            db = db * coef[:, None]
+            weight_acc = dw.sum(dim=0) if weight_acc is None else weight_acc + dw.sum(dim=0)
+            bias_acc = db.sum(dim=0) if bias_acc is None else bias_acc + db.sum(dim=0)
+        self._assign_grad(module.weight, weight_acc)
+        self._assign_grad(module.bias, bias_acc)
+
     def _average_and_noise(self) -> None:
-        # Sensitivity of each group sum is that group's clip. z is the
-        # multiplier on the sum. The averaged gradient's noise std is z*C/L.
+        # Each layer sum has sensitivity C. z is the multiplier on that sum.
+        # The averaged gradient's noise std is z*C/L.
         if self.lot_size is None:
             raise RuntimeError("example DP needs lot_size to average the noised sum")
         scale = 1.0 / float(self.lot_size)
+        noise_std = self.z * self.clip * scale
         for p in self._params:
             if p.grad is None:
                 continue
             p.grad.mul_(scale)
-            clip = self.clip_trap if id(p) in self._trap_param_ids else self.clip
-            noise_std = self.z * clip * scale
             if noise_std > 0.0:
                 if self.generator is None:
                     noise = torch.randn(
@@ -753,6 +839,28 @@ class _TinyGN(nn.Module):
         return z + self.frozen(z)
 
 
+def _per_layer_clipped_mean(module, x1, x2, clip: float) -> torch.Tensor:
+    leaves = []
+    for sub in module.modules():
+        if isinstance(sub, _LEAF_TYPES) and any(
+            p.requires_grad for p in sub.parameters(recurse=False)
+        ):
+            leaves.append(sub)
+    params = [p for p in module.parameters() if p.requires_grad]
+    acc = [torch.zeros(p.numel()) for p in params]
+    index = {id(p): i for i, p in enumerate(params)}
+    for i in range(x1.shape[0]):
+        module.zero_grad(set_to_none=True)
+        _two_view_loss(module, x1[i : i + 1], x2[i : i + 1]).sum().backward()
+        for leaf in leaves:
+            local = [p for p in leaf.parameters(recurse=False) if p.requires_grad]
+            vec = torch.cat([p.grad.detach().flatten().float().cpu() for p in local])
+            coef = min(1.0, clip / max(float(vec.norm()), 1e-12))
+            for p in local:
+                acc[index[id(p)]] += coef * p.grad.detach().flatten().float().cpu()
+    return torch.cat(acc) / float(x1.shape[0])
+
+
 def _micro_grads(module, x1, x2):
     params = [p for p in module.parameters() if p.requires_grad]
     grads = []
@@ -836,16 +944,15 @@ def _check_example_dp() -> None:
     assert torch.allclose(got, mean, rtol=1e-5, atol=1e-5), "unclipped average is not the mean gradient"
 
     clip = float(micro.norm(dim=1).min()) * 0.5
-    coef = (clip / micro.norm(dim=1)).clamp(max=1)
-    manual = (micro * coef[:, None]).sum(dim=0) / x1.shape[0]
+    manual = _per_layer_clipped_mean(net, x1, x2, clip)
     dp_clip = ExampleDP(clip=clip, noise_multiplier=0.0, lot_size=4)
     dp_clip.attach(net)
     dp_clip.private_backward(_two_view_loss(net, x1, x2))
     assert torch.allclose(_flat(net), manual, rtol=1e-5, atol=1e-5), "clipped average mismatch"
     stats = dp_clip.consume_stats()
     assert stats["n"] == 4
-    assert stats["clip_frac"] == 1.0, stats
-    assert stats["median"] == stats["median"]
+    assert stats["clip_frac"] > 0.0, stats
+    assert stats["layer_max"] == stats["layer_max"]
 
     z = 0.5
     gen = torch.Generator()
@@ -948,53 +1055,46 @@ def _check_example_dp() -> None:
     assert len(lots) == 3
     assert lots[0] == [0, 1, 2, 3]
 
-    class _TrapNet(nn.Module):
+    class _WideNet(nn.Module):
         def __init__(self):
             super().__init__()
-            self.trap = nn.Linear(4, 4, bias=False)
-            self.backbone = nn.Linear(4, 3, bias=False)
+            self.wide = nn.Linear(4, 4, bias=False)
+            self.small = nn.Linear(4, 3, bias=False)
 
         def forward(self, x):
-            t = self.trap(x)
-            h = self.backbone(x + t.detach())
-            return h + 1000.0 * t.mean(dim=-1, keepdim=True)
+            wide = self.wide(x)
+            small = self.small(x + wide.detach())
+            return small + 100.0 * wide.mean(dim=-1, keepdim=True)
 
-    trap_net = _TrapNet()
-    trap_x1 = torch.randn(4, 4)
-    trap_x2 = torch.randn(4, 4)
-    trap_cal = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4, clip_trap=100.0, calibrate=True)
-    trap_cal.attach(trap_net, trap_module=trap_net.trap)
-    trap_cal.private_backward(_two_view_loss(trap_net, trap_x1, trap_x2))
-    assert trap_cal.last_trap_norms is not None
-    assert trap_cal.last_norms is not None
-    trap_cal.close()
-
-    bb_params = [p for p in trap_net.backbone.parameters() if p.requires_grad]
-    tr_params = [p for p in trap_net.trap.parameters() if p.requires_grad]
-    bb_micro = []
-    tr_micro = []
+    wide_net = _WideNet()
+    wide_x1 = torch.randn(4, 4)
+    wide_x2 = torch.randn(4, 4)
+    small_params = [p for p in wide_net.small.parameters() if p.requires_grad]
+    wide_params = [p for p in wide_net.wide.parameters() if p.requires_grad]
+    small_micro = []
+    wide_micro = []
     for i in range(4):
-        trap_net.zero_grad(set_to_none=True)
-        _two_view_loss(trap_net, trap_x1[i : i + 1], trap_x2[i : i + 1]).sum().backward()
-        bb_micro.append(_flat_params(bb_params))
-        tr_micro.append(_flat_params(tr_params))
-    bb_micro = torch.stack(bb_micro)
-    tr_micro = torch.stack(tr_micro)
-    C, Ctrap = 8.0, 10000.0
-    ref_bb = (bb_micro * (C / bb_micro.norm(dim=1).clamp_min(1e-12)).clamp(max=1)[:, None]).sum(0) / 4
-    ref_tr = (tr_micro * (Ctrap / tr_micro.norm(dim=1).clamp_min(1e-12)).clamp(max=1)[:, None]).sum(0) / 4
-    trap_dp = ExampleDP(clip=C, noise_multiplier=0.0, lot_size=4, clip_trap=Ctrap)
-    trap_dp.attach(trap_net, trap_module=trap_net.trap)
-    trap_dp.private_backward(_two_view_loss(trap_net, trap_x1, trap_x2))
-    got_bb = _flat_params(bb_params)
-    got_tr = _flat_params(tr_params)
-    assert torch.allclose(got_bb, ref_bb, rtol=1e-5, atol=1e-5), (
-        f"independent backbone clip mismatch {(got_bb - ref_bb).norm()}"
+        wide_net.zero_grad(set_to_none=True)
+        _two_view_loss(wide_net, wide_x1[i : i + 1], wide_x2[i : i + 1]).sum().backward()
+        small_micro.append(_flat_params(small_params))
+        wide_micro.append(_flat_params(wide_params))
+    small_micro = torch.stack(small_micro)
+    wide_micro = torch.stack(wide_micro)
+    assert float(wide_micro.norm(dim=1).median()) > 50.0 * float(small_micro.norm(dim=1).median())
+    C = 1.0
+    ref_small = (
+        small_micro * (C / small_micro.norm(dim=1).clamp_min(1e-12)).clamp(max=1)[:, None]
+    ).sum(0) / 4
+    wide_dp = ExampleDP(clip=C, noise_multiplier=0.0, lot_size=4)
+    wide_dp.attach(wide_net)
+    wide_dp.private_backward(_two_view_loss(wide_net, wide_x1, wide_x2))
+    got_small = _flat_params(small_params)
+    assert torch.allclose(got_small, ref_small, rtol=1e-5, atol=1e-5), (
+        f"per-layer clip let the wide layer rescale the small layer {(got_small - ref_small).norm()}"
     )
-    assert torch.allclose(got_tr, ref_tr, rtol=1e-5, atol=1e-5), (
-        f"independent trap clip mismatch {(got_tr - ref_tr).norm()}"
-    )
-    trap_dp.close()
+    wide_dp.close()
+
+    _check_loki_noise()
 
     # Eval-mode BatchNorm affine norms, used only by the public-reference path.
     class _BNTiny(nn.Module):
@@ -1034,6 +1134,112 @@ def _check_example_dp() -> None:
     cast_dp.close()
     dp.close()
     print("example_dp: self-checks passed")
+
+
+def _check_loki_noise() -> None:
+    """A high-norm leak layer must not rescale the backbone, and noise must hide it."""
+    from attacks import Loki, LokiConfig
+
+    torch.manual_seed(0)
+    cfg = LokiConfig(
+        image_shape=(3, 8, 8),
+        num_clients=1,
+        local_dataset_size=8,
+        fc_multiplier=4,
+        csf=1e5,
+        fedavg=True,
+        device="cpu",
+        rel_floor=0.0,
+    )
+    loki = Loki(cfg)
+
+    class _Backbone(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(3, 8, 3, padding=1, bias=False)
+            self.gn = nn.GroupNorm(2, 8)
+            self.fc = nn.Linear(8, 4)
+
+        def forward(self, x):
+            h = self.gn(self.conv(x)).relu().mean(dim=(2, 3))
+            return self.fc(h)
+
+    class _Enc(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.leak = loki.build_module(active_cid=0)
+            self.net = _Backbone()
+
+        def forward(self, x):
+            return self.net(self.leak(x, residual=True))
+
+    images = []
+    for brightness in (0.15, 0.35, 0.55, 0.75):
+        images.append(torch.full((3, 8, 8), brightness))
+    x = torch.stack(images).clamp(0, 1)
+    y = torch.tensor([0, 1, 2, 3])
+
+    def cosine(a, b):
+        a = a.reshape(-1).float()
+        b = b.reshape(-1).float()
+        return float(torch.dot(a, b) / (a.norm() * b.norm() + 1e-12))
+
+    def fired_cosine(weight_update):
+        frags, mass = loki.reconstruct_with_fired(weight_update, target_cid=0)
+        fired = loki.fired_mask(mass, rel_floor=0.0)
+        scores = []
+        for i in range(x.shape[0]):
+            best = 0.0
+            for j in range(frags.shape[0]):
+                if bool(fired[j]):
+                    best = max(best, abs(cosine(frags[j], x[i])))
+            scores.append(best)
+        return sum(scores) / len(scores)
+
+    def run(clip, z):
+        enc = _Enc()
+        enc.train()
+        before_fc1 = enc.leak.fc1.weight.detach().clone()
+        before_bb = enc.net.conv.weight.detach().clone()
+        dp = ExampleDP(clip=clip, noise_multiplier=z, lot_size=4)
+        dp.attach(enc)
+        per = torch.nn.functional.cross_entropy(enc(x), y, reduction="none")
+        dp.private_backward(per)
+        with torch.no_grad():
+            for p in enc.parameters():
+                if p.grad is not None:
+                    p.add_(p.grad, alpha=-1.0)
+        recon = fired_cosine(before_fc1 - enc.leak.fc1.weight.detach())
+        bb = float((enc.net.conv.weight.detach() - before_bb).norm())
+        dp.close()
+        return recon, bb
+
+    clean, _ = run(1e9, 0.0)
+    clipped, bb_clip = run(1.0, 0.0)
+    noisy, _ = run(1.0, 2.4)
+    assert clean > 0.95, f"armed leak did not reconstruct: {clean}"
+    assert clipped > 0.95, f"clipping alone hid the leak: {clipped}"
+    assert noisy < 0.5, f"DP noise left the leak readable: {noisy}"
+
+    torch.manual_seed(0)
+    plain = _Backbone()
+    plain.train()
+    before = plain.conv.weight.detach().clone()
+    dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4)
+    dp.attach(plain)
+    per = torch.nn.functional.cross_entropy(plain(x), y, reduction="none")
+    dp.private_backward(per)
+    with torch.no_grad():
+        plain.conv.weight.add_(plain.conv.weight.grad, alpha=-1.0)
+    bb_plain = float((plain.conv.weight.detach() - before).norm())
+    dp.close()
+    assert bb_clip > 0.2 * bb_plain, (
+        f"high-norm leak crushed the backbone update {bb_clip} vs {bb_plain}"
+    )
+    print(
+        f"example_dp: leak check clean={clean:.3f} clipped={clipped:.3f} "
+        f"noisy={noisy:.3f} backbone={bb_clip:.3f}/{bb_plain:.3f}"
+    )
 
 
 def _check_byol_wiring() -> None:

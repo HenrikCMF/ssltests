@@ -356,10 +356,7 @@ class SimpleBYOL:
                 )
             # With a public block BatchNorm stays in train mode: batch statistics
             # are computed over private+public together, with the public part fixed.
-            trap = getattr(self.online_encoder, "loki", None)
-            example_dp.attach(
-                self.online_encoder, self.predictor, trap_module=trap
-            )
+            example_dp.attach(self.online_encoder, self.predictor)
         # Optimizer state was parked on CPU by load() (so it didn't occupy GPU during
         # the blend); bring it onto the training device now, before any step().
         try:

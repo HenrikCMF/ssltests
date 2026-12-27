@@ -133,16 +133,19 @@ def noise_std_for_eps(eps: float, delta: float, rounds: int, clip: float) -> flo
 # Example-level accountant: Poisson-subsampled Gaussian (RDP)
 # ---------------------------------------------------------------------------
 #
-# One local step releases the sum of per-example clipped gradients. That query
-# has L2 sensitivity C (add/remove one example; a clipped gradient has norm at
-# most C). The noise multiplier z is the std of the Gaussian in units of C, so
-# the sum is noised by N(0, (z C)^2 I). Dividing by the lot size is
-# post-processing and is not a second query.
+# One local step clips every trainable leaf module to the same radius C and
+# releases that layer's sum of per-example clipped gradients. Each such query
+# has L2 sensitivity C (add/remove one example; a clipped layer gradient has
+# norm at most C). The noise multiplier z is the std of the Gaussian in units
+# of C, so each layer sum is noised by N(0, (z C)^2 I). Dividing by the lot
+# size is post-processing and is not a second query. The layer releases
+# compose, so the accountant's step count is local steps times the number of
+# clipped layers.
 #
-# The lot is the client's existing minibatch. It is accounted as Poisson
-# subsampling with rate q = batch_size / client_dataset_size (0.0256 for a
-# batch of 256 out of 10,000). Composition is over every local step of every
-# round, not once per round.
+# The lot is a Poisson sample of the client's dataset at rate
+# q = expected_lot / client_dataset_size (0.0256 for a lot of 256 out of
+# 10,000). Composition is over every local step of every round, not once per
+# round.
 #
 # RDP of the sampled Gaussian is Mironov, Talwar, Zhang (arXiv:1908.10530),
 # converted to (eps, delta) with Balle et al. 2020, Theorem 21 — the same
