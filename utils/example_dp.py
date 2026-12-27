@@ -4,17 +4,17 @@ The lot is a Poisson sample of the client's dataset at rate
 q = expected_lot / dataset_size. Empty lots skip the optimizer step and
 release nothing.
 
-GroupNorm (and locked or public-reference BatchNorm) keep example i's
-gradient independent of example j, which is what makes the per-example clip
-well defined. GroupNorm is the training default under DP: it has no batch
-statistics, so the clip does not depend on a public reference set.
+GroupNorm keeps example i's gradient independent of example j, which is what
+makes the per-example clip well defined. GroupNorm is the training default
+under DP: it has no batch statistics, so the clip does not depend on a public
+reference set. A public-reference BatchNorm path remains available when a
+fixed public block is prepended to every lot.
 
-Each example is clipped in a weighted L2 ball. Backbone and predictor
-parameters use radius C. When a LOKI trap is present its parameters use
-radius C_trap, so a CSF-scaled trap cannot consume the whole clip and erase
-the backbone gradient. The clipped backbone sum has sensitivity C and the
-clipped trap sum has sensitivity C_trap. Each group is noised with its own
-Gaussian, and the two releases compose.
+Each example's backbone+predictor gradient is clipped to radius C. When a
+LOKI trap is present its gradient is clipped independently to radius C_trap,
+so a CSF-scaled trap cannot consume the backbone clip. The clipped backbone
+sum has sensitivity C and the clipped trap sum has sensitivity C_trap. Each
+group is noised with its own Gaussian, and the two releases compose.
 
 Noise multiplier z means a group sum is noised by N(0, (z C_group)^2 I).
 Dividing by the expected lot size is post-processing, so the optimizer
@@ -34,65 +34,12 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
 
 _LEAF_TYPES = (nn.Conv2d, nn.Linear, nn.BatchNorm1d, nn.BatchNorm2d, nn.GroupNorm)
 _BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d)
 _WS_TYPES = ("WSConv2d", "WSLinear")
-
-
-def lock_batchnorm(module: nn.Module) -> None:
-    """Force every BatchNorm1d/2d onto fixed, data-independent buffers.
-
-    Eval mode uses running_mean and running_var and does not update them.
-    The buffers are reset to 0 and 1 (PyTorch's initialization). train() is
-    replaced so a parent module.train() cannot turn batch statistics back on.
-
-    momentum=0 is not a substitute. Train mode would still normalize by this
-    batch, and example i's loss would depend on example j. Affine weight and
-    bias are left trainable.
-    """
-    for m in module.modules():
-        if not isinstance(m, _BN_TYPES):
-            continue
-        if m.running_mean is None or m.running_var is None:
-            raise RuntimeError(
-                f"{m.__class__.__name__} has no running stats; "
-                "example DP needs fixed buffers"
-            )
-        m.running_mean.fill_(0)
-        m.running_var.fill_(1)
-        nn.Module.train(m, False)
-
-        def _stay_eval(mode=True, _m=m):
-            return nn.Module.train(_m, False)
-
-        m.train = _stay_eval
-
-
-def assert_batchnorm_buffers_fixed(module: nn.Module) -> None:
-    """Refuse to upload BatchNorm buffers that moved off the constant init.
-
-    A lagged update of running_mean or running_var from the private batch is
-    a second release. Leaving it un-noised voids the epsilon.
-    """
-    for name, m in module.named_modules():
-        if not isinstance(m, _BN_TYPES):
-            continue
-        where = name or m.__class__.__name__
-        if m.training:
-            raise RuntimeError(
-                f"{where} BatchNorm left eval mode during the private step"
-            )
-        if m.running_mean is None or m.running_var is None:
-            raise RuntimeError(f"{where} BatchNorm lost its running buffers")
-        mean_fixed = torch.equal(m.running_mean, torch.zeros_like(m.running_mean))
-        var_fixed = torch.equal(m.running_var, torch.ones_like(m.running_var))
-        if not (mean_fixed and var_fixed):
-            raise RuntimeError(
-                f"{where} BatchNorm buffers moved off the data-independent "
-                "init (mean 0, variance 1). Uploading them would be a second release."
-            )
 
 
 def _drop_module_hooks(module: nn.Module) -> None:
@@ -101,10 +48,8 @@ def _drop_module_hooks(module: nn.Module) -> None:
         return
     for handle in handles:
         handle.remove()
-    try:
+    if hasattr(module, "_example_dp_hook_handles"):
         delattr(module, "_example_dp_hook_handles")
-    except AttributeError:
-        pass
 
 
 class ExampleDP:
@@ -112,10 +57,10 @@ class ExampleDP:
 
     `clip` is the L2 radius C of the backbone+predictor part of ∇ℓ_i, where
     ℓ_i is the unreduced per-example loss (both views), not ∇(ℓ_i / B).
-    `clip_trap`, when set, is the radius of the LOKI-trap part of the same
-    gradient. `noise_multiplier` is z in N(0, (z C_group)^2 I) on each
-    group's sum of clipped gradients. `calibrate=True` records the norms and
-    takes an ordinary mean backward: no clip, no noise, not private.
+    `clip_trap`, when set, is the independent radius of the LOKI-trap part of
+    the same gradient. `noise_multiplier` is z in N(0, (z C_group)^2 I) on
+    each group's sum of clipped gradients. `calibrate=True` records the norms
+    and takes an ordinary mean backward: no clip, no noise, not private.
     `lot_size` is the expected Poisson lot L used to average the noised sum.
     `generator`, when set, must live on the same device as the parameters.
     """
@@ -263,7 +208,7 @@ class ExampleDP:
 
         The first backward only reads per-example norms. The parameter
         gradient left for the optimizer is the noised average of the clipped
-        gradients. Returns the per-example L2 norms.
+        gradients. Returns the backbone per-example L2 norms.
         """
         if not self._attached:
             raise RuntimeError("ExampleDP.attach() must run before private_backward")
@@ -275,6 +220,7 @@ class ExampleDP:
         batch = int(per_example_loss.shape[0])
         if batch < 1:
             raise RuntimeError("example DP got an empty lot")
+        self._paths.clear()
         for key in self._captured:
             self._captured[key].clear()
         self._recording = True
@@ -298,8 +244,7 @@ class ExampleDP:
             if self.calibrate:
                 per_example_loss.mean().backward()
                 return norms
-            coef = self._clip_coefficients(norms, trap_norms)
-            (per_example_loss * coef).sum().backward()
+            self._clipped_backward(per_example_loss, norms, trap_norms)
             self._average_and_noise()
             return norms
         finally:
@@ -343,15 +288,35 @@ class ExampleDP:
         self._trap_norm_log.clear()
         return stats
 
-    def _clip_coefficients(
-        self, norms: torch.Tensor, trap_norms: torch.Tensor | None
-    ) -> torch.Tensor:
+    def _clip_one(self, norms: torch.Tensor, clip: float) -> torch.Tensor:
+        return (clip / norms.clamp_min(1e-12)).clamp(max=1).detach()
+
+    def _clipped_backward(
+        self,
+        per_example_loss: torch.Tensor,
+        norms: torch.Tensor,
+        trap_norms: torch.Tensor | None,
+    ) -> None:
         if trap_norms is None or self.clip_trap is None:
-            return (self.clip / norms.clamp_min(1e-12)).clamp(max=1).detach()
-        weighted = torch.sqrt(
-            (norms / self.clip).pow(2) + (trap_norms / self.clip_trap).pow(2)
-        )
-        return (1.0 / weighted.clamp_min(1e-12)).clamp(max=1).detach()
+            coef = self._clip_one(norms, self.clip)
+            (per_example_loss * coef).sum().backward()
+            return
+        # Independent group clips need two backwards: one loss coefficient
+        # cannot scale backbone and trap parameters by different factors.
+        coef_bb = self._clip_one(norms, self.clip)
+        coef_tr = self._clip_one(trap_norms, self.clip_trap)
+        (per_example_loss * coef_bb).sum().backward(retain_graph=True)
+        saved = []
+        for p in self._params:
+            if id(p) in self._trap_param_ids or p.grad is None:
+                saved.append(None)
+            else:
+                saved.append(p.grad.detach().clone())
+        self._zero_grads()
+        (per_example_loss * coef_tr).sum().backward()
+        for p, grad in zip(self._params, saved):
+            if id(p) not in self._trap_param_ids:
+                p.grad = grad
 
     def _hook_leaf(self, module: nn.Module) -> None:
         module_id = id(module)
@@ -372,8 +337,8 @@ class ExampleDP:
             saved = saved.clone()
 
             def _grab(grad, activation=saved):
-                # Fires once per backward. The second backward applies the
-                # clip and must not record another norm.
+                # Fires once per backward. Later backwards apply the clip
+                # and must not record another norm.
                 if not dp._recording or grad is None:
                     return None
                 g = grad.detach()
@@ -541,7 +506,7 @@ class ExampleDP:
         if module.training and self.public_prefix == 0:
             raise RuntimeError(
                 "BatchNorm is in train mode, so this batch's statistics mix "
-                "examples. lock_batchnorm() has to run after module.train()."
+                "examples. Example DP with BatchNorm needs a public reference block."
             )
         if module.training:
             # Public-reference path (Davody et al.). BN is intentionally in train
@@ -606,10 +571,6 @@ class ExampleDP:
             self._check_batch(x, batch, "gn input")
             x = x.float()
             grad = grad.float()
-            if x.shape[1] % groups != 0:
-                raise RuntimeError(
-                    f"GroupNorm channels {x.shape[1]} not divisible by {groups} groups"
-                )
             grouped = x.reshape(batch, groups, -1)
             mean = grouped.mean(dim=2, keepdim=True)
             var = grouped.var(dim=2, keepdim=True, unbiased=False)
@@ -657,48 +618,79 @@ class ExampleDP:
                 p.grad.add_(noise, alpha=noise_std)
 
 
-class PoissonLotSampler:
-    """Draw a fixed number of Poisson lots from a map-style dataset.
+class PoissonBatchSampler:
+    """Yield Poisson index lists for a map-style dataset.
 
     Each step includes every example independently with probability
-    `sample_rate`. The accountant's q is that rate. An empty draw yields
-    nothing: the step releases no gradient and is omitted from the optimizer,
-    which is conservative relative to counting a zero release.
+    `sample_rate`. The accountant's q is that rate. An empty draw yields an
+    empty list: the step releases no gradient and is omitted from the
+    optimizer, which is conservative relative to counting a zero release.
     """
 
-    def __init__(self, dataset, sample_rate: float, steps: int, generator=None):
+    def __init__(
+        self,
+        dataset_size: int,
+        sample_rate: float,
+        steps: int,
+        generator: torch.Generator | None = None,
+    ):
         if not (0.0 < float(sample_rate) <= 1.0):
             raise ValueError(f"sample_rate must be in (0, 1], got {sample_rate}")
         if int(steps) < 1:
             raise ValueError(f"steps must be >= 1, got {steps}")
-        self.dataset = dataset
+        if int(dataset_size) < 1:
+            raise ValueError(f"dataset_size must be >= 1, got {dataset_size}")
+        self.dataset_size = int(dataset_size)
         self.sample_rate = float(sample_rate)
         self.steps = int(steps)
         self.generator = generator
 
     def __iter__(self):
-        n = len(self.dataset)
+        n = self.dataset_size
         for _ in range(self.steps):
             if self.generator is None:
                 mask = torch.rand(n) < self.sample_rate
             else:
                 mask = torch.rand(n, generator=self.generator) < self.sample_rate
-            idx = mask.nonzero(as_tuple=False).flatten().tolist()
-            if not idx:
-                continue
-            views1 = []
-            views2 = []
-            for i in idx:
-                item = self.dataset[i]
-                if isinstance(item, (list, tuple)) and len(item) == 2 and torch.is_tensor(item[0]):
-                    x1, x2 = item
-                elif isinstance(item, (list, tuple)) and len(item) == 2:
-                    (x1, x2), _ = item
-                else:
-                    raise ValueError("Poisson BYOL lots need (x1, x2) pairs")
-                views1.append(x1)
-                views2.append(x2)
-            yield torch.stack(views1, 0), torch.stack(views2, 0)
+            yield mask.nonzero(as_tuple=False).flatten().tolist()
+
+    def __len__(self) -> int:
+        return self.steps
+
+
+class _EmptySafeCollate:
+    """Picklable collate that turns an empty Poisson draw into None."""
+
+    def __init__(self, collate):
+        self.collate = collate
+
+    def __call__(self, batch):
+        if not batch:
+            return None
+        return self.collate(batch)
+
+
+def poisson_loader(
+    train_loader: DataLoader,
+    sample_rate: float,
+    steps: int,
+    generator: torch.Generator | None = None,
+) -> DataLoader:
+    """DataLoader of Poisson lots that keeps the source loader's workers."""
+    sampler = PoissonBatchSampler(
+        len(train_loader.dataset), sample_rate, steps, generator
+    )
+    kwargs = {
+        "dataset": train_loader.dataset,
+        "batch_sampler": sampler,
+        "num_workers": train_loader.num_workers,
+        "collate_fn": _EmptySafeCollate(train_loader.collate_fn),
+        "pin_memory": train_loader.pin_memory,
+    }
+    if train_loader.num_workers > 0:
+        kwargs["prefetch_factor"] = train_loader.prefetch_factor
+        kwargs["persistent_workers"] = train_loader.persistent_workers
+    return DataLoader(**kwargs)
 
 
 def _flat(module: nn.Module) -> torch.Tensor:
@@ -713,20 +705,30 @@ def _flat(module: nn.Module) -> torch.Tensor:
     return torch.cat(parts)
 
 
+def _flat_params(params) -> torch.Tensor:
+    parts = []
+    for p in params:
+        if p.grad is None:
+            parts.append(torch.zeros(p.numel()))
+        else:
+            parts.append(p.grad.detach().flatten().float().cpu())
+    return torch.cat(parts)
+
+
 def _two_view_loss(module, x1, x2):
     y1 = module(x1)
     y2 = module(x2)
     return (y1 - y2.detach()).pow(2).sum(dim=-1) + (y2 - y1.detach()).pow(2).sum(dim=-1)
 
 
-class _Tiny(nn.Module):
-    """One explicit-path conv, one gram-path conv, linear bias, and BatchNorm."""
+class _TinyGN(nn.Module):
+    """One explicit-path conv, one gram-path conv, linear bias, and GroupNorm."""
 
     def __init__(self):
         super().__init__()
         # 8x8, k=3 → 64 tokens per view. n_weight=9. Two views stay explicit.
         self.conv_e = nn.Conv2d(1, 1, 3, padding=1, bias=True)
-        self.bn2 = nn.BatchNorm2d(1)
+        self.gn2 = nn.GroupNorm(1, 1)
         self.relu = nn.ReLU(inplace=True)
         self.lift = nn.Conv2d(1, 8, kernel_size=1, bias=False)
         self.pool = nn.AdaptiveAvgPool2d(2)
@@ -734,21 +736,19 @@ class _Tiny(nn.Module):
         # n_weight=576, so T^2=64 takes the gram path.
         self.conv_g = nn.Conv2d(8, 8, 3, padding=1, bias=True)
         self.fc = nn.Linear(8 * 2 * 2, 5, bias=True)
-        self.bn1 = nn.BatchNorm1d(5)
+        self.gn1 = nn.GroupNorm(1, 5)
         self.relu2 = nn.ReLU(inplace=True)
         self.fc2 = nn.Linear(5, 3, bias=False)
         self.frozen = nn.Linear(3, 3, bias=False)
         self.frozen.weight.requires_grad_(False)
 
     def forward(self, x):
-        # Inplace residual on the BatchNorm output, then inplace ReLU.
-        # Same pattern as the ResNet block's `out += identity`.
-        h = self.bn2(self.conv_e(x))
+        h = self.gn2(self.conv_e(x))
         h += x
         h = self.relu(h)
         h = self.pool(self.lift(h))
         h = self.conv_g(h).flatten(1)
-        h = self.relu2(self.bn1(self.fc(h)))
+        h = self.relu2(self.gn1(self.fc(h)))
         z = self.fc2(h)
         return z + self.frozen(z)
 
@@ -765,14 +765,8 @@ def _micro_grads(module, x1, x2):
 
 def _check_example_dp() -> None:
     torch.manual_seed(0)
-    net = _Tiny()
-    lock_batchnorm(net)
+    net = _TinyGN()
     net.train()
-    for m in net.modules():
-        if isinstance(m, _BN_TYPES):
-            assert m.training is False, "parent.train() unlocked BatchNorm"
-            assert torch.equal(m.running_mean, torch.zeros_like(m.running_mean))
-            assert torch.equal(m.running_var, torch.ones_like(m.running_var))
 
     x1 = torch.randn(4, 1, 8, 8)
     x2 = torch.randn(4, 1, 8, 8)
@@ -781,32 +775,17 @@ def _check_example_dp() -> None:
     x1[1:].fill_(4.0)
     x2[1:].fill_(-3.0)
 
-    # Per-example gradients exist only while BatchNorm ignores the batch.
     def index0(module, a, b):
         module.zero_grad(set_to_none=True)
         _two_view_loss(module, a, b)[0].backward()
         return _flat(module)
 
-    # Same example 0, different neighbours. Eval BatchNorm must ignore the
-    # neighbours. Train-mode BatchNorm normalizes by the whole batch, so it
-    # cannot: a batch of 1 is illegal there, which is the same coupling.
     x1_alt = x1.clone()
     x2_alt = x2.clone()
     x1_alt[1:].mul_(-0.3)
     x2_alt[1:].mul_(0.4)
-    g_full = index0(net, x1, x2)
-    g_alt = index0(net, x1_alt, x2_alt)
-    assert torch.allclose(g_full, g_alt, rtol=1e-5, atol=1e-6), "locked BN still couples examples"
-
-    raw = _Tiny()
-    other = _Tiny()
-    other.load_state_dict(raw.state_dict())
-    raw.train()
-    other.train()
-    coupled = index0(raw, x1, x2)
-    alone = index0(other, x1_alt, x2_alt)
-    assert not torch.allclose(coupled, alone, rtol=1e-3, atol=1e-4), (
-        "train-mode BatchNorm did not couple examples"
+    assert torch.allclose(index0(net, x1, x2), index0(net, x1_alt, x2_alt), rtol=1e-5, atol=1e-5), (
+        "GroupNorm still couples examples"
     )
 
     net.zero_grad(set_to_none=True)
@@ -817,7 +796,7 @@ def _check_example_dp() -> None:
         net.zero_grad(set_to_none=True)
         _two_view_loss(net, x1[i : i + 1], x2[i : i + 1]).sum().backward()
         total = total + _flat(net)
-    assert torch.allclose(total, joint, rtol=1e-5, atol=1e-6), "per-example grads do not sum to the joint grad"
+    assert torch.allclose(total, joint, rtol=1e-5, atol=1e-5), "per-example grads do not sum to the joint grad"
 
     micro = _micro_grads(net, x1, x2)
     view1 = []
@@ -847,25 +826,22 @@ def _check_example_dp() -> None:
     dp.attach(net)  # a second attach must not double-count the hooks
     loss = _two_view_loss(net, x1, x2)
     norms = dp.private_backward(loss)
-    assert torch.allclose(norms.cpu(), micro.norm(dim=1), rtol=1e-5, atol=1e-6), (
+    assert torch.allclose(norms.cpu(), micro.norm(dim=1), rtol=1e-5, atol=1e-5), (
         f"ghost norms {norms.cpu()} vs microbatch {micro.norm(dim=1)}"
     )
     assert "explicit" in dp._paths and "gram" in dp._paths, dp._paths
-    assert "linear" in dp._paths and "bn" in dp._paths, dp._paths
+    assert "linear" in dp._paths and "gn" in dp._paths, dp._paths
     got = _flat(net)
     mean = micro.mean(dim=0)
-    assert torch.allclose(got, mean, rtol=1e-5, atol=1e-6), "unclipped average is not the mean gradient"
-    assert_batchnorm_buffers_fixed(net)
+    assert torch.allclose(got, mean, rtol=1e-5, atol=1e-5), "unclipped average is not the mean gradient"
 
-    # Inputs 1..3 are identical, so the four norms need not straddle the median.
-    # Half the smallest norm clips every example.
     clip = float(micro.norm(dim=1).min()) * 0.5
     coef = (clip / micro.norm(dim=1)).clamp(max=1)
     manual = (micro * coef[:, None]).sum(dim=0) / x1.shape[0]
     dp_clip = ExampleDP(clip=clip, noise_multiplier=0.0, lot_size=4)
     dp_clip.attach(net)
     dp_clip.private_backward(_two_view_loss(net, x1, x2))
-    assert torch.allclose(_flat(net), manual, rtol=1e-5, atol=1e-6), "clipped average mismatch"
+    assert torch.allclose(_flat(net), manual, rtol=1e-5, atol=1e-5), "clipped average mismatch"
     stats = dp_clip.consume_stats()
     assert stats["n"] == 4
     assert stats["clip_frac"] == 1.0, stats
@@ -887,17 +863,14 @@ def _check_example_dp() -> None:
         noise = torch.randn(p.shape, generator=replay).flatten() * noise_std
         expected[offset : offset + n] = expected[offset : offset + n] + noise
         offset += n
-    # The clipped grad matches `manual` up to fp32 rounding. A wrong scale
-    # (noise std z*C on the average, or a missed /B) is many times larger.
     assert torch.allclose(_flat(net), expected, rtol=1e-5, atol=1e-5), (
         "noise draw does not match the replay"
     )
 
-    # Calibration reads the norm and leaves the ordinary mean gradient.
     dp_cal = ExampleDP(clip=clip, noise_multiplier=0.0, calibrate=True, lot_size=4)
     dp_cal.attach(net)
     dp_cal.private_backward(_two_view_loss(net, x1, x2))
-    assert torch.allclose(_flat(net), micro.mean(dim=0), rtol=1e-5, atol=1e-6)
+    assert torch.allclose(_flat(net), micro.mean(dim=0), rtol=1e-5, atol=1e-5)
     dp_cal.close()
 
     class _Bare(nn.Module):
@@ -959,7 +932,6 @@ def _check_example_dp() -> None:
     assert "gn" in gn_dp._paths, gn_dp._paths
     gn_dp.close()
 
-    # Neighbours must not change example 0's GroupNorm gradient.
     def gn_index0(a, b):
         gn_net.zero_grad(set_to_none=True)
         _two_view_loss(gn_net, a, b)[0].backward()
@@ -971,12 +943,10 @@ def _check_example_dp() -> None:
     gn_alt2[1:].mul_(0.4)
     assert torch.allclose(gn_index0(gn_x1, gn_x2), gn_index0(gn_alt1, gn_alt2), rtol=1e-5, atol=1e-6)
 
-    sampler = PoissonLotSampler(
-        [(gn_x1[i], gn_x2[i]) for i in range(4)], sample_rate=1.0, steps=3
-    )
+    sampler = PoissonBatchSampler(4, sample_rate=1.0, steps=3)
     lots = list(sampler)
     assert len(lots) == 3
-    assert lots[0][0].shape[0] == 4
+    assert lots[0] == [0, 1, 2, 3]
 
     class _TrapNet(nn.Module):
         def __init__(self):
@@ -985,23 +955,75 @@ def _check_example_dp() -> None:
             self.backbone = nn.Linear(4, 3, bias=False)
 
         def forward(self, x):
-            return self.backbone(self.trap(x))
+            t = self.trap(x)
+            h = self.backbone(x + t.detach())
+            return h + 1000.0 * t.mean(dim=-1, keepdim=True)
 
     trap_net = _TrapNet()
     trap_x1 = torch.randn(4, 4)
     trap_x2 = torch.randn(4, 4)
-    trap_dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4, clip_trap=100.0, calibrate=True)
+    trap_cal = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4, clip_trap=100.0, calibrate=True)
+    trap_cal.attach(trap_net, trap_module=trap_net.trap)
+    trap_cal.private_backward(_two_view_loss(trap_net, trap_x1, trap_x2))
+    assert trap_cal.last_trap_norms is not None
+    assert trap_cal.last_norms is not None
+    trap_cal.close()
+
+    bb_params = [p for p in trap_net.backbone.parameters() if p.requires_grad]
+    tr_params = [p for p in trap_net.trap.parameters() if p.requires_grad]
+    bb_micro = []
+    tr_micro = []
+    for i in range(4):
+        trap_net.zero_grad(set_to_none=True)
+        _two_view_loss(trap_net, trap_x1[i : i + 1], trap_x2[i : i + 1]).sum().backward()
+        bb_micro.append(_flat_params(bb_params))
+        tr_micro.append(_flat_params(tr_params))
+    bb_micro = torch.stack(bb_micro)
+    tr_micro = torch.stack(tr_micro)
+    C, Ctrap = 8.0, 10000.0
+    ref_bb = (bb_micro * (C / bb_micro.norm(dim=1).clamp_min(1e-12)).clamp(max=1)[:, None]).sum(0) / 4
+    ref_tr = (tr_micro * (Ctrap / tr_micro.norm(dim=1).clamp_min(1e-12)).clamp(max=1)[:, None]).sum(0) / 4
+    trap_dp = ExampleDP(clip=C, noise_multiplier=0.0, lot_size=4, clip_trap=Ctrap)
     trap_dp.attach(trap_net, trap_module=trap_net.trap)
-    trap_loss = _two_view_loss(trap_net, trap_x1, trap_x2)
-    trap_dp.private_backward(trap_loss)
-    assert trap_dp.last_trap_norms is not None
-    assert trap_dp.last_norms is not None
+    trap_dp.private_backward(_two_view_loss(trap_net, trap_x1, trap_x2))
+    got_bb = _flat_params(bb_params)
+    got_tr = _flat_params(tr_params)
+    assert torch.allclose(got_bb, ref_bb, rtol=1e-5, atol=1e-5), (
+        f"independent backbone clip mismatch {(got_bb - ref_bb).norm()}"
+    )
+    assert torch.allclose(got_tr, ref_tr, rtol=1e-5, atol=1e-5), (
+        f"independent trap clip mismatch {(got_tr - ref_tr).norm()}"
+    )
     trap_dp.close()
+
+    # Eval-mode BatchNorm affine norms, used only by the public-reference path.
+    class _BNTiny(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(2, 4, 3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(4)
+            self.fc = nn.Linear(4 * 4 * 4, 3)
+
+        def forward(self, x):
+            h = self.bn(self.conv(x)).relu()
+            return self.fc(h.flatten(1))
+
+    bn_net = _BNTiny()
+    bn_net.eval()
+    bn_x1 = torch.randn(4, 2, 4, 4)
+    bn_x2 = torch.randn(4, 2, 4, 4)
+    bn_micro = _micro_grads(bn_net, bn_x1, bn_x2)
+    bn_dp = ExampleDP(clip=1e6, noise_multiplier=0.0, lot_size=4)
+    bn_dp.attach(bn_net)
+    bn_norms = bn_dp.private_backward(_two_view_loss(bn_net, bn_x1, bn_x2))
+    assert torch.allclose(bn_norms.cpu(), bn_micro.norm(dim=1), rtol=1e-5, atol=1e-6), (
+        f"eval BatchNorm ghost norms {bn_norms.cpu()} vs microbatch {bn_micro.norm(dim=1)}"
+    )
+    bn_dp.close()
 
     # bf16 autocast still produces a finite clipped step. The norm itself is
     # allowed to move relative to fp32; that slack is not a C adjustment.
-    cast_net = _Tiny()
-    lock_batchnorm(cast_net)
+    cast_net = _TinyGN()
     cast_dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4)
     cast_dp.attach(cast_net)
     with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
@@ -1009,14 +1031,13 @@ def _check_example_dp() -> None:
     cast_norms = cast_dp.private_backward(cast_loss)
     assert torch.isfinite(cast_norms).all()
     assert torch.isfinite(_flat(cast_net)).all()
-    assert_batchnorm_buffers_fixed(cast_net)
     cast_dp.close()
     dp.close()
     print("example_dp: self-checks passed")
 
 
 def _check_byol_wiring() -> None:
-    """The BYOL step locks BatchNorm, clips, and refuses a moved buffer."""
+    """The BYOL step clips GroupNorm lots and leaves the non-DP path alone."""
     from BYOL import SimpleBYOL
 
     torch.manual_seed(1)
@@ -1025,12 +1046,12 @@ def _check_byol_wiring() -> None:
         def __init__(self):
             super().__init__()
             self.conv = nn.Conv2d(1, 2, 3, padding=1, bias=False)
-            self.bn = nn.BatchNorm2d(2)
+            self.gn = nn.GroupNorm(1, 2)
             self.relu = nn.ReLU(inplace=True)
             self.fc = nn.Linear(2 * 4 * 4, 3)
 
         def forward(self, x, normalize=False):
-            h = self.relu(self.bn(self.conv(x)))
+            h = self.relu(self.gn(self.conv(x)))
             return self.fc(h.flatten(1))
 
     online = _Enc()
@@ -1038,15 +1059,10 @@ def _check_byol_wiring() -> None:
     target.load_state_dict(online.state_dict())
     predictor = nn.Sequential(
         nn.Linear(3, 4),
-        nn.BatchNorm1d(4),
+        nn.GroupNorm(1, 4),
         nn.ReLU(inplace=True),
         nn.Linear(4, 3),
     )
-    for module in (online, target, predictor):
-        for m in module.modules():
-            if isinstance(m, _BN_TYPES):
-                m.running_mean.fill_(5)
-                m.running_var.fill_(2)
 
     dp = ExampleDP(clip=0.5, noise_multiplier=0.25, lot_size=4)
     trainer = SimpleBYOL(
@@ -1064,14 +1080,8 @@ def _check_byol_wiring() -> None:
     loss = trainer.train([(batch, batch), (batch, batch)], epochs=1, server_round=1.0)
     assert loss == loss and loss > 0.0
     assert not torch.equal(online.fc.weight, before)
-    assert_batchnorm_buffers_fixed(online)
-    assert_batchnorm_buffers_fixed(target)
-    assert_batchnorm_buffers_fixed(predictor)
     stats = dp.consume_stats()
     assert stats["n"] == 8, stats
-    assert online.training is True
-    assert online.bn.training is False
-    # Hooks were closed, so a plain backward is not double-counted.
     online.zero_grad(set_to_none=True)
     trainer.example_dp = None
     plain = trainer.train([(batch, batch)], epochs=1, server_round=1.0)

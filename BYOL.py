@@ -6,11 +6,7 @@ import torch
 import math
 import torch.nn as nn
 import torch.nn.functional as F
-from utils.example_dp import (
-    PoissonLotSampler,
-    assert_batchnorm_buffers_fixed,
-    lock_batchnorm,
-)
+from utils.example_dp import poisson_loader
 
 # ---- Background model-save infrastructure (client-side I/O overlap) ---------- #
 # torch.save of a client's ~2.25 GB state (the LOKI trap fc1 dominates) blocks the
@@ -354,16 +350,12 @@ class SimpleBYOL:
         )
         if example_dp is not None:
             if public_source is None and uses_batchnorm:
-                # Parent train() just put every BatchNorm back into train mode.
-                # Lock after that. The target is not switched to train() here, but
-                # a freshly built one starts in train mode, and no_grad does not
-                # stop BatchNorm from refreshing its buffers.
-                lock_batchnorm(self.online_encoder)
-                lock_batchnorm(self.target_encoder)
-                lock_batchnorm(self.predictor)
-            # With a public block BatchNorm deliberately STAYS in train mode: the
-            # whole point is that batch statistics are computed over private+public
-            # together, with the public part fixed. Locking them would defeat it.
+                raise RuntimeError(
+                    "example DP with BatchNorm requires a public reference block. "
+                    "Use NORM=gn otherwise."
+                )
+            # With a public block BatchNorm stays in train mode: batch statistics
+            # are computed over private+public together, with the public part fixed.
             trap = getattr(self.online_encoder, "loki", None)
             example_dp.attach(
                 self.online_encoder, self.predictor, trap_module=trap
@@ -395,14 +387,20 @@ class SimpleBYOL:
             for _ in range(epochs):
                 total_loss, num_batches = 0.0, 0
                 if example_dp is not None and example_dp.poisson:
-                    batches = PoissonLotSampler(
-                        train_loader.dataset,
+                    batches = poisson_loader(
+                        train_loader,
                         example_dp.sample_rate,
                         len(train_loader),
                     )
                 else:
                     batches = train_loader
                 for batch in batches:
+                    if batch is None:
+                        # Empty Poisson lot: no release, but the LR step still counts.
+                        current_global_step += 1
+                        progress = current_global_step / total_global_steps
+                        self.set_lr(self.lr * 0.5 * (1 + math.cos(math.pi * progress)))
+                        continue
                     if isinstance(batch, (list, tuple)) and len(batch) == 2:
                         x1, x2 = batch
                     elif isinstance(batch, (list, tuple)) and len(batch) == 3:
@@ -464,15 +462,6 @@ class SimpleBYOL:
                     total_loss  += loss.item()
                     num_batches += 1
 
-            if example_dp is not None and public_source is None and uses_batchnorm:
-                # Only the locked-BN path promises fixed buffers. With a public
-                # block, BN is in train mode on purpose and its running stats are a
-                # function of private+public data. They ARE in the uploaded state
-                # dict, which is why they are restored to their pre-round values
-                # below: the upload must carry no un-noised private statistic.
-                assert_batchnorm_buffers_fixed(self.online_encoder)
-                assert_batchnorm_buffers_fixed(self.target_encoder)
-                assert_batchnorm_buffers_fixed(self.predictor)
             return total_loss / max(1, num_batches)
         finally:
             if bn_snapshot is not None:

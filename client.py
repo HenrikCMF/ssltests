@@ -417,6 +417,11 @@ class FedClient(fl.client.NumPyClient):
                     print(f"[DP-PUBLIC] M={_pub.shape[0]} public images from "
                           f"{key} at {_pub.shape[-1]}px (feeds BatchNorm, excluded "
                           f"from the loss)", flush=True)
+        if self.dp_mode == "example" and self.norm == "bn" and self.public_source is None:
+            raise ValueError(
+                "DP_MODE=example with NORM=bn requires PUBLIC_DATASET. "
+                "The default DP normalisation is NORM=gn."
+            )
         if self.dp_mode == "example":
             self._setup_example_dp(batch_size)
 
@@ -595,6 +600,8 @@ class FedClient(fl.client.NumPyClient):
                 "max": float("nan"),
                 "clip_frac": 0.0,
                 "n": 0,
+                "trap_median": float("nan"),
+                "trap_p90": float("nan"),
             }
         z = self.example_z
         clip = self.dp_clip
@@ -602,10 +609,13 @@ class FedClient(fl.client.NumPyClient):
         noise = z * clip / lot
         rnd = int(self.NUM_ROUND)
         if self.dp_calibrate:
+            trap_med = stats.get("trap_median", float("nan"))
+            trap_p90 = stats.get("trap_p90", float("nan"))
             print(
                 f"[DP-CAL] r{rnd} example |g| median={stats['median']:.4g} "
                 f"p90={stats['p90']:.4g} max={stats['max']:.4g} n={stats['n']} "
                 f"C={clip:g} would_clip={stats['clip_frac']:.3f} "
+                f"trap_median={trap_med:.4g} trap_p90={trap_p90:.4g} "
                 f"q={self.example_q:.6g} N={self.example_n} steps={self.example_steps} "
                 "(no clip, no noise; not private)",
                 flush=True,

@@ -218,6 +218,7 @@ _tmp, _ema, tmp_pred = build_models(
     emb_dim=EMBEDDING_SIZE, loki=LOKI_ATTACK, loki_image_shape=_image_shape,
     loki_fc_size=LOKI_FC_SIZE, loki_num_kernels=LOKI_NUM_KERNELS,
     ssl_method=SSL_METHOD, norm=NORM,
+    weight_std=(False if DP_MODE == "example" else None),
 )
 if tmp_pred is None:
     init_nds = sd_float_arrays(_tmp)

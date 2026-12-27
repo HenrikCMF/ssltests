@@ -337,7 +337,8 @@ def build_models(emb_dim=2048, loki=False, loki_image_shape=(3, 32, 32),
              weight standardization on the encoder and predictor conv/linear
              layers. The stored weights stay raw; the forward standardizes them.
              The LOKI module is not standardized. Checkpoints are not
-             interchangeable with "bn".
+             interchangeable with "bn". Pass weight_std=False to keep GroupNorm
+             without that rewrite, which per-example DP needs.
     """
     if ssl_method not in ("byol", "orchestra"):
         raise ValueError(f"ssl_method must be 'byol' or 'orchestra', got {ssl_method!r}")
