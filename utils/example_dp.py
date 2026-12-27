@@ -44,6 +44,7 @@ from torch.utils.data import DataLoader
 _LEAF_TYPES = (nn.Conv2d, nn.Linear, nn.BatchNorm1d, nn.BatchNorm2d, nn.GroupNorm)
 _BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d)
 _WS_TYPES = ("WSConv2d", "WSLinear")
+_CONV_BATCH_CHUNK = 32
 
 
 def count_clip_layers(*roots: nn.Module) -> int:
@@ -117,7 +118,6 @@ class ExampleDP:
         self._leaves: list[nn.Module] = []
         self._handles: list = []
         self._captured: dict = {}
-        self._payloads: list = []
         self._params: list[torch.nn.Parameter] = []
         self._norm_log: list[torch.Tensor] = []
         self._layer_norm_log: list[torch.Tensor] = []
@@ -147,7 +147,6 @@ class ExampleDP:
                     self._params.append(p)
         self._leaves = []
         self._captured = {}
-        self._payloads = []
         for root in roots:
             for sub in root.modules():
                 if type(sub).__name__ in _WS_TYPES:
@@ -191,7 +190,6 @@ class ExampleDP:
                     delattr(sub, "_example_dp_hook_handles")
         self._leaves.clear()
         self._captured.clear()
-        self._payloads.clear()
         self._params.clear()
         self._roots.clear()
         self._attached = False
@@ -217,8 +215,7 @@ class ExampleDP:
         if batch < 1:
             raise RuntimeError("example DP got an empty lot")
         self._paths.clear()
-        for key in self._captured:
-            self._captured[key].clear()
+        self._captured = {id(leaf): [] for leaf in self._leaves}
         self._recording = True
         try:
             # The capture backward is the last use of the graph unless
@@ -229,31 +226,26 @@ class ExampleDP:
                     "example DP saw no per-example activations. "
                     "attach() has to run before the forward that produced this loss."
                 )
-            norms, layer_norms = self._norms_from_captured(batch, per_example_loss.device)
+            # Drop the unclipped joint grads before the leaf loop so they do
+            # not coexist with captured activations. Calibration still needs
+            # the graph for a later mean backward, so it zeros afterwards.
+            if not self.calibrate:
+                self._zero_grads()
+            norms, layer_norms = self._clip_from_captured(batch, per_example_loss.device)
             self.last_norms = norms.detach()
             self.last_layer_norms = layer_norms.detach()
             self._norm_log.append(norms.detach().float().cpu())
             self._layer_norm_log.append(layer_norms.detach().float().cpu())
             self._recording = False
             if self.calibrate:
-                for key in self._captured:
-                    self._captured[key].clear()
-                self._payloads.clear()
                 self._zero_grads()
                 per_example_loss.mean().backward()
                 return norms
-            self._zero_grads()
-            self._write_clipped_grads(layer_norms)
-            for key in self._captured:
-                self._captured[key].clear()
-            self._payloads.clear()
             self._average_and_noise()
             return norms
         finally:
             self._recording = False
-            for key in self._captured:
-                self._captured[key].clear()
-            self._payloads.clear()
+            self._captured = {id(leaf): [] for leaf in self._leaves}
 
     def consume_stats(self) -> dict:
         """Median, p90, max, and clip fraction of the norms since the last call."""
@@ -304,20 +296,14 @@ class ExampleDP:
                 return None
             # Save the input the weight gradient is a function of. A later
             # inplace ReLU or residual add must not overwrite it.
-            saved = x.detach()
-            if saved.dtype != torch.float32:
-                saved = saved.float()
-            saved = saved.clone()
+            saved = x.detach().clone()
 
             def _grab(grad, activation=saved):
                 # Fires once per backward. Later backwards apply the clip
                 # and must not record another norm.
                 if not dp._recording or grad is None:
                     return None
-                g = grad.detach()
-                if g.dtype != torch.float32:
-                    g = g.float()
-                dp._captured[module_id].append((activation, g.clone()))
+                dp._captured[module_id].append((activation, grad.detach().clone()))
                 return None
 
             # A full backward hook wraps the output in a custom Function, and
@@ -361,46 +347,45 @@ class ExampleDP:
     def _layer_stats(self, module: nn.Module, pairs, batch: int):
         if isinstance(module, nn.Linear):
             return self._linear_stats(module, pairs, batch)
-        if isinstance(module, nn.Conv2d):
-            return self._conv_stats(module, pairs, batch)
         if isinstance(module, _BN_TYPES):
             return self._bn_stats(module, pairs, batch)
         if isinstance(module, nn.GroupNorm):
             return self._gn_stats(module, pairs, batch)
         raise RuntimeError(f"no per-example norm for {type(module).__name__}")
 
-    def _norms_from_captured(
+    def _clip_from_captured(
         self, batch: int, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-leaf norms, and clipped grads unless calibrating.
+
+        Each leaf pops its captured pairs, forms that leaf's norms, optionally
+        writes the clipped sum, then drops the pairs before the next leaf.
+        """
         full_sq = torch.zeros(batch, device=device, dtype=torch.float32)
         layer_norms = []
-        self._payloads = []
         for module in self._leaves:
-            pairs = self._strip_public(self._captured.get(id(module)) or [], batch)
-            if not pairs:
+            raw = self._captured.pop(id(module), None) or []
+            if not raw:
                 layer_norms.append(torch.zeros(batch, device=device, dtype=torch.float32))
-                self._payloads.append(None)
                 continue
-            part, payload = self._layer_stats(module, pairs, batch)
-            full_sq = full_sq + part
-            layer_norms.append(torch.sqrt(part.clamp_min(0)))
-            self._payloads.append(payload)
-        return torch.sqrt(full_sq.clamp_min(0)), torch.stack(layer_norms, dim=1)
-
-    def _write_clipped_grads(self, layer_norms: torch.Tensor) -> None:
-        for index, module in enumerate(self._leaves):
-            payload = self._payloads[index]
-            if payload is None:
-                continue
-            coef = (self.clip / layer_norms[:, index].clamp_min(1e-12)).clamp(max=1)
-            if isinstance(module, nn.Linear):
-                self._linear_clipped_grad(module, payload, coef)
-            elif isinstance(module, nn.Conv2d):
-                self._conv_clipped_grad(module, payload, coef)
-            elif isinstance(module, (_BN_TYPES, nn.GroupNorm)):
-                self._affine_clipped_grad(module, payload, coef)
+            if isinstance(module, nn.Conv2d):
+                part = self._conv_clip(module, raw, batch)
+                payload = None
             else:
-                raise RuntimeError(f"no clipped gradient for {type(module).__name__}")
+                pairs = self._strip_public(raw, batch)
+                part, payload = self._layer_stats(module, pairs, batch)
+            full_sq = full_sq + part
+            layer_norm = torch.sqrt(part.clamp_min(0))
+            layer_norms.append(layer_norm)
+            if not self.calibrate and not isinstance(module, nn.Conv2d):
+                coef = (self.clip / layer_norm.clamp_min(1e-12)).clamp(max=1)
+                if isinstance(module, nn.Linear):
+                    self._linear_clipped_grad(module, payload, coef)
+                elif isinstance(module, (_BN_TYPES, nn.GroupNorm)):
+                    self._affine_clipped_grad(module, payload, coef)
+                else:
+                    raise RuntimeError(f"no clipped gradient for {type(module).__name__}")
+        return torch.sqrt(full_sq.clamp_min(0)), torch.stack(layer_norms, dim=1)
 
     def _assign_grad(self, param: torch.nn.Parameter | None, value: torch.Tensor) -> None:
         if param is None or not param.requires_grad:
@@ -419,8 +404,8 @@ class ExampleDP:
         for x, grad in pairs:
             self._check_batch(x, batch, "linear input")
             self._check_batch(grad, batch, "linear grad")
-            x = x.reshape(batch, -1, x.shape[-1])
-            grad = grad.reshape(batch, -1, grad.shape[-1])
+            x = x.float().reshape(batch, -1, x.shape[-1])
+            grad = grad.float().reshape(batch, -1, grad.shape[-1])
             if x.shape[1] != grad.shape[1]:
                 raise RuntimeError(
                     f"linear tokens {x.shape[1]} vs grad tokens {grad.shape[1]}"
@@ -442,12 +427,18 @@ class ExampleDP:
         self._paths.append("linear")
         return norm_sq, (act, gout)
 
-    def _conv_stats(self, module: nn.Conv2d, pairs, batch: int):
-        if module.groups != 1:
+    def _require_rows(self, tensor: torch.Tensor, batch: int, what: str) -> None:
+        need = self.public_prefix + batch
+        if tensor.shape[0] < need:
             raise RuntimeError(
-                "example DP supports Conv2d groups=1 only, "
-                f"got groups={module.groups}"
+                f"{what} has batch {tensor.shape[0]}, need public prefix "
+                f"{self.public_prefix} + lot {batch}"
             )
+
+    def _conv_chunk(self, module: nn.Conv2d, pairs, start: int, end: int):
+        """Unfold one private batch chunk from raw captured (act, grad) pairs."""
+        p = self.public_prefix
+        chunk = end - start
         xs = []
         gs = []
         for x, grad in pairs:
@@ -456,8 +447,12 @@ class ExampleDP:
                     "Conv2d expected NCHW activations, "
                     f"got {tuple(x.shape)} and {tuple(grad.shape)}"
                 )
-            self._check_batch(x, batch, "conv input")
-            self._check_batch(grad, batch, "conv grad")
+            x = x[p + start:p + end].float()
+            grad = grad[p + start:p + end].float()
+            if x.shape[0] != chunk or grad.shape[0] != chunk:
+                raise RuntimeError(
+                    f"conv chunk [{start}:{end}] got {x.shape[0]}/{grad.shape[0]} rows"
+                )
             unf = F.unfold(
                 x,
                 kernel_size=module.kernel_size,
@@ -465,35 +460,85 @@ class ExampleDP:
                 padding=module.padding,
                 stride=module.stride,
             )
-            grad_flat = grad.reshape(batch, grad.shape[1], -1)
+            grad_flat = grad.reshape(chunk, grad.shape[1], -1)
             if unf.shape[-1] != grad_flat.shape[-1]:
                 raise RuntimeError(
                     f"unfold length {unf.shape[-1]} != grad spatial {grad_flat.shape[-1]}"
                 )
             xs.append(unf)
             gs.append(grad_flat)
-        act = torch.cat(xs, dim=2).contiguous()   # [B, K, T]
-        gout = torch.cat(gs, dim=2).contiguous()  # [B, Cout, T]
-        tokens = act.shape[-1]
-        n_weight = gout.shape[1] * act.shape[1]
-        if module.weight is None or not module.weight.requires_grad:
-            norm_sq = torch.zeros(batch, device=act.device, dtype=torch.float32)
-        elif tokens * tokens <= n_weight:
-            # Gram is the smaller temporary. Late ResNet layers land here.
-            self._paths.append("gram")
-            xx = torch.bmm(act.transpose(1, 2), act)
-            gg = torch.bmm(gout.transpose(1, 2), gout)
-            norm_sq = (xx * gg).sum(dim=(1, 2))
-        else:
-            # Explicit per-example weight gradient. The stem lands here:
-            # spatial tokens dwarf the 3x3 kernel.
-            self._paths.append("explicit")
-            per_example = torch.bmm(gout, act.transpose(1, 2))
-            norm_sq = per_example.pow(2).sum(dim=(1, 2))
-        if module.bias is not None and module.bias.requires_grad:
-            bias_g = gout.sum(dim=2)
-            norm_sq = norm_sq + bias_g.pow(2).sum(dim=1)
-        return norm_sq, (act, gout)
+        act = torch.cat(xs, dim=2).contiguous()   # [Bc, K, T]
+        gout = torch.cat(gs, dim=2).contiguous()  # [Bc, Cout, T]
+        return act, gout
+
+    def _conv_clip(self, module: nn.Conv2d, pairs, batch: int) -> torch.Tensor:
+        """Norm and, unless calibrating, clip one Conv2d leaf in a single chunk loop."""
+        if module.groups != 1:
+            raise RuntimeError(
+                "example DP supports Conv2d groups=1 only, "
+                f"got groups={module.groups}"
+            )
+        for x, grad in pairs:
+            self._require_rows(x, batch, "conv input")
+            self._require_rows(grad, batch, "conv grad")
+        device = pairs[0][0].device
+        norm_sq = torch.zeros(batch, device=device, dtype=torch.float32)
+        has_weight = module.weight is not None and module.weight.requires_grad
+        has_bias = module.bias is not None and module.bias.requires_grad
+        path = None
+        weight_acc = None
+        bias_acc = None
+        for start in range(0, batch, _CONV_BATCH_CHUNK):
+            end = min(start + _CONV_BATCH_CHUNK, batch)
+            act_c, gout_c = self._conv_chunk(module, pairs, start, end)
+            tokens = act_c.shape[-1]
+            n_weight = gout_c.shape[1] * act_c.shape[1]
+            per_example = None
+            if not has_weight:
+                chunk_sq = torch.zeros(end - start, device=device, dtype=torch.float32)
+            elif tokens * tokens <= n_weight:
+                # Gram is the smaller temporary. Late ResNet layers land here.
+                path = "gram"
+                xx = torch.bmm(act_c.transpose(1, 2), act_c)
+                gg = torch.bmm(gout_c.transpose(1, 2), gout_c)
+                chunk_sq = (xx * gg).sum(dim=(1, 2))
+            else:
+                # Explicit per-example weight gradient. The stem lands here:
+                # spatial tokens dwarf the 3x3 kernel.
+                path = "explicit"
+                per_example = torch.bmm(gout_c, act_c.transpose(1, 2))
+                chunk_sq = per_example.pow(2).sum(dim=(1, 2))
+            if has_bias:
+                bias_g = gout_c.sum(dim=2)
+                chunk_sq = chunk_sq + bias_g.pow(2).sum(dim=1)
+            norm_sq[start:end] = chunk_sq
+            if self.calibrate:
+                continue
+            coef_c = (self.clip / torch.sqrt(chunk_sq.clamp_min(0)).clamp_min(1e-12)).clamp(max=1)
+            if per_example is not None:
+                chunk_w = torch.einsum("b,bok->ok", coef_c, per_example)
+                weight_acc = chunk_w if weight_acc is None else weight_acc + chunk_w
+                if has_bias:
+                    gout_c.mul_(coef_c[:, None, None])
+                    chunk_b = gout_c.sum(dim=(0, 2))
+                    bias_acc = chunk_b if bias_acc is None else bias_acc + chunk_b
+            else:
+                gout_c.mul_(coef_c[:, None, None])
+                if has_weight:
+                    chunk_w = torch.matmul(
+                        gout_c.permute(1, 0, 2).reshape(gout_c.shape[1], -1),
+                        act_c.permute(0, 2, 1).reshape(-1, act_c.shape[1]),
+                    )
+                    weight_acc = chunk_w if weight_acc is None else weight_acc + chunk_w
+                if has_bias:
+                    chunk_b = gout_c.sum(dim=(0, 2))
+                    bias_acc = chunk_b if bias_acc is None else bias_acc + chunk_b
+        if path is not None:
+            self._paths.append(path)
+        if not self.calibrate:
+            self._assign_grad(module.weight, weight_acc)
+            self._assign_grad(module.bias, bias_acc)
+        return norm_sq
 
     def _bn_stats(self, module: nn.Module, pairs, batch: int):
         if module.training and self.public_prefix == 0:
@@ -593,18 +638,6 @@ class ExampleDP:
             weight_acc = torch.einsum("bto,bti->oi", gout, act)
         if module.bias is not None and module.bias.requires_grad:
             bias_acc = gout.sum(dim=(0, 1))
-        self._assign_grad(module.weight, weight_acc)
-        self._assign_grad(module.bias, bias_acc)
-
-    def _conv_clipped_grad(self, module: nn.Conv2d, payload, coef: torch.Tensor) -> None:
-        act, gout = payload
-        gout = gout * coef[:, None, None]
-        weight_acc = None
-        bias_acc = None
-        if module.weight is not None and module.weight.requires_grad:
-            weight_acc = torch.einsum("bot,bkt->ok", gout, act)
-        if module.bias is not None and module.bias.requires_grad:
-            bias_acc = gout.sum(dim=(0, 2))
         self._assign_grad(module.weight, weight_acc)
         self._assign_grad(module.bias, bias_acc)
 
@@ -1346,7 +1379,72 @@ def _check_byol_public_bn() -> None:
     print("example_dp: public BatchNorm slice passed")
 
 
+def _captured_tensors(dp: ExampleDP) -> list:
+    held = []
+    for pairs in dp._captured.values():
+        for pair in pairs:
+            held.extend(pair)
+    return held
+
+
+def _check_chunked_conv() -> None:
+    """Chunked Conv2d matches the microbatch reference across a chunk boundary."""
+    torch.manual_seed(3)
+
+    class _ConvNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            # 8x8, k=3 → 64 tokens/view. Two views stay on the explicit path.
+            self.conv_e = nn.Conv2d(2, 3, 3, padding=1, bias=True)
+            self.gn = nn.GroupNorm(1, 3)
+            self.pool = nn.AdaptiveAvgPool2d(2)
+            # 2x2, k=3 → 4 tokens/view. T^2 takes the gram path.
+            self.conv_g = nn.Conv2d(3, 8, 3, padding=1, bias=True)
+            self.fc = nn.Linear(8 * 2 * 2, 4)
+
+        def forward(self, x):
+            h = self.gn(self.conv_e(x)).relu()
+            h = self.conv_g(self.pool(h)).flatten(1)
+            return self.fc(h)
+
+    batch = 37
+    assert batch > _CONV_BATCH_CHUNK
+
+    def run(dtype, rtol, atol):
+        net = _ConvNet().to(dtype=dtype)
+        net.train()
+        x1 = torch.randn(batch, 2, 8, 8, dtype=dtype)
+        x2 = torch.randn(batch, 2, 8, 8, dtype=dtype)
+        micro = _micro_grads(net, x1, x2)
+        clip = float(micro.norm(dim=1).median())
+        manual = _per_layer_clipped_mean(net, x1, x2, clip)
+        dp = ExampleDP(clip=clip, noise_multiplier=0.0, lot_size=batch)
+        dp.attach(net)
+        norms = dp.private_backward(_two_view_loss(net, x1, x2))
+        assert torch.allclose(norms.cpu().float(), micro.norm(dim=1), rtol=rtol, atol=atol), (
+            f"{dtype} chunked norms {norms.cpu()} vs microbatch {micro.norm(dim=1)}"
+        )
+        assert torch.allclose(_flat(net), manual, rtol=rtol, atol=atol), (
+            f"{dtype} chunked clipped grads diverged from the microbatch clip"
+        )
+        assert "explicit" in dp._paths and "gram" in dp._paths, dp._paths
+        assert dp._paths.count("explicit") == 1 and dp._paths.count("gram") == 1, dp._paths
+        assert not _captured_tensors(dp), "captured tensors lingered after private_backward"
+        dp_cal = ExampleDP(clip=clip, noise_multiplier=0.0, calibrate=True, lot_size=batch)
+        dp_cal.attach(net)
+        cal_norms = dp_cal.private_backward(_two_view_loss(net, x1, x2))
+        assert torch.allclose(cal_norms.cpu().float(), norms.cpu().float(), rtol=rtol, atol=atol)
+        assert not _captured_tensors(dp_cal), "captured tensors lingered after calibrate"
+        dp.close()
+        dp_cal.close()
+
+    run(torch.float32, 1e-5, 1e-5)
+    run(torch.bfloat16, 2e-2, 2e-2)
+    print("example_dp: chunked Conv2d passed")
+
+
 if __name__ == "__main__":
     _check_example_dp()
+    _check_chunked_conv()
     _check_byol_wiring()
     _check_byol_public_bn()
