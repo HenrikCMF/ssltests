@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader, TensorDataset
 # directory is sys.path[0]; the repo root has to be added for dataloader/utils.*.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utils.architectures import ResNet18Projv3
+from utils.architectures import ResNet18Projv3, norm_from_env
 from dataloader import CIFAR10BYOLClientData, CIFAR100BYOLClientData, TinyImageNetBYOLClientData
 
 EMBEDDING_SIZE = 2048          # must match training (FedEMA_run.py)
@@ -45,7 +45,7 @@ DATASETS = {
 
 
 def load_encoder(ckpt_path, device):
-    model = ResNet18Projv3(emb_dim=EMBEDDING_SIZE)
+    model = ResNet18Projv3(emb_dim=EMBEDDING_SIZE, norm=norm_from_env())
     sd = torch.load(ckpt_path, map_location="cpu")
     if isinstance(sd, dict) and "state_dict" in sd and not any(k.startswith("backbone") for k in sd):
         sd = sd["state_dict"]

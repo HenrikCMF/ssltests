@@ -6,7 +6,7 @@ os.environ.setdefault("RAY_memory_monitor_refresh_ms", "0")
 import flwr as fl
 from flwr.common import ndarrays_to_parameters
 from client import FedClient, _state_dict_keys_float, LOCAL_WEIGHTS, parse_dp_mode
-from utils.architectures import ORCHESTRA_PROJ_DIM
+from utils.architectures import ORCHESTRA_PROJ_DIM, norm_from_env
 import shutil
 from pathlib import Path
 import torch
@@ -52,8 +52,29 @@ def _read_dp_snr():
 DP_SNR             = _read_dp_snr()  # target SNR_obs in dB; required for DP_MODE=layer
 
 BYOL_BASE_LR     = 0.032  # LR at batch size 128; scaled linearly with batch size
+# Weight decay and EMA target rate. Defaults are the historical constants, so an
+# unset environment builds exactly the same optimizer/EMA as before. Richemond et
+# al. (arXiv:2010.10241) Sec. 3.3 needed WD 3e-8 and a 0.999 target rate for their
+# GN+WS BYOL, so both are env-overridable for that comparison.
+BYOL_WD          = float(os.getenv("BYOL_WD", "5e-4"))
+BYOL_EMA         = float(os.getenv("BYOL_EMA", "0.99"))
+if not (0.0 <= BYOL_EMA < 1.0):
+    raise ValueError(f"BYOL_EMA must be in [0, 1), got {BYOL_EMA}")
+if BYOL_WD < 0.0:
+    raise ValueError(f"BYOL_WD must be >= 0, got {BYOL_WD}")
 
 SSL_METHOD         = os.getenv("SSL_METHOD", "byol")  # "byol" | "orchestra"
+NORM               = norm_from_env()  # "bn" (default) | "gn"
+# Richemond et al. Sec. 3.2 BN-statistics init for the GN+WS model. Reads the
+# private batch, so a run using it is NOT private unless the init is accounted
+# for. Off by default; only applies when NORM=gn.
+NORM_INIT          = os.getenv("NORM_INIT", "0") == "1"
+# Davody et al. (arXiv:2006.10919): fixed public images prepended to each lot so
+# BatchNorm statistics stop being a function of the private batch, making
+# per-example DP-SGD valid. Requires DP_MODE=example and NORM=bn. The public set
+# must be DISJOINT from the private partitions. M=128 is the paper CIFAR-10 value.
+PUBLIC_DATASET     = os.getenv("PUBLIC_DATASET", "none")
+PUBLIC_BATCH       = int(os.getenv("PUBLIC_BATCH", "128"))
 
 ORCHESTRA_BASE_LR  = 0.01
 ORCHESTRA_REF_BATCH = 256
@@ -133,6 +154,8 @@ def client_fn(context: Context) -> fl.client.Client:
         total_rounds=NUM_ROUNDS,
         embedding_size=EMBEDDING_SIZE,
         byol_base_lr=BYOL_BASE_LR,
+        byol_wd=BYOL_WD,
+        byol_ema=BYOL_EMA,
         loki=LOKI_ATTACK,
         loki_fc_size=LOKI_FC_SIZE,
         loki_num_kernels=LOKI_NUM_KERNELS,
@@ -157,6 +180,10 @@ def client_fn(context: Context) -> fl.client.Client:
         orchestra_memory_size=ORCHESTRA_MEMORY,
         orchestra_temperature=ORCHESTRA_T,
         orchestra_ema=ORCHESTRA_EMA,
+        norm=NORM,
+        norm_init=NORM_INIT,
+        public_dataset=PUBLIC_DATASET,
+        public_batch=PUBLIC_BATCH,
     ).to_client()
 def sd_float_arrays(module: torch.nn.Module):
     sd = module.state_dict()
@@ -174,7 +201,7 @@ def sd_float_arrays_bn(module):
 _tmp, _ema, tmp_pred = build_models(
     emb_dim=EMBEDDING_SIZE, loki=LOKI_ATTACK, loki_image_shape=_image_shape,
     loki_fc_size=LOKI_FC_SIZE, loki_num_kernels=LOKI_NUM_KERNELS,
-    ssl_method=SSL_METHOD,
+    ssl_method=SSL_METHOD, norm=NORM,
 )
 if tmp_pred is None:
     init_nds = sd_float_arrays(_tmp)
@@ -219,7 +246,7 @@ if __name__ == "__main__":
         orchestra_base_lr=ORCHESTRA_BASE_LR, orchestra_ref_batch=ORCHESTRA_REF_BATCH,
         orchestra_ema=ORCHESTRA_EMA, orchestra_t=ORCHESTRA_T,
         batch_size=BATCH_SIZE, use_autoscaler=USE_AUTOSCALER,
-        byol_base_lr=BYOL_BASE_LR)
+        byol_base_lr=BYOL_BASE_LR, norm=NORM)
     if LOKI_ATTACK:
         run_logging.print_loki_summary(
             loki_mode=LOKI_MODE, loki_extract_all=_loki_extract_all,

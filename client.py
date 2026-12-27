@@ -13,7 +13,9 @@ import torch
 import flwr as fl
 from pathlib import Path
 from dataloader import CIFAR10BYOLClientData, CIFAR100BYOLClientData, TinyImageNetBYOLClientData
-from utils.architectures import build_models, ORCHESTRA_PROJ_DIM
+from utils.architectures import (
+    build_models, init_norm_from_batchnorm, ORCHESTRA_PROJ_DIM, parse_norm,
+)
 from BYOL import SimpleBYOL
 from orchestra import SimpleOrchestra, pack_centroids, unpack_centroids
 from utils.dp_accounting import (
@@ -153,7 +155,7 @@ _MODEL_CACHE = {}
 def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
                          loki_fc_size: int, loki_num_kernels: int,
                          loki_image_shape, use_compile: bool,
-                         ssl_method: str = "byol"):
+                         ssl_method: str = "byol", norm: str = "bn"):
     """Return the (online, target, predictor-or-None) triple for this architecture.
 
     With use_compile the triple is built + compiled once per process and reused
@@ -163,10 +165,11 @@ def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
         return build_models(
             emb_dim=embedding_size, loki=loki, loki_image_shape=loki_image_shape,
             loki_fc_size=loki_fc_size, loki_num_kernels=loki_num_kernels,
-            ssl_method=ssl_method,
+            ssl_method=ssl_method, norm=norm,
         )
 
-    key = (dataset, embedding_size, loki, loki_fc_size, loki_num_kernels, ssl_method)
+    key = (dataset, embedding_size, loki, loki_fc_size, loki_num_kernels,
+           ssl_method, norm)
     triple = _MODEL_CACHE.get(key)
     if triple is None:
         # Drop any resident triple for a different arch first so we never hold two
@@ -175,7 +178,7 @@ def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
         model, ema, predictor = build_models(
             emb_dim=embedding_size, loki=loki, loki_image_shape=loki_image_shape,
             loki_fc_size=loki_fc_size, loki_num_kernels=loki_num_kernels,
-            ssl_method=ssl_method,
+            ssl_method=ssl_method, norm=norm,
         )
         # Compile IN PLACE (nn.Module.compile) rather than reassigning to a
         # torch.compile(...) wrapper: in place keeps the same object, class and
@@ -211,6 +214,8 @@ class FedClient(fl.client.NumPyClient):
     def __init__(self, cid: int, num_partitions: int, local_epochs: int,
                  batch_size: int, total_rounds: int, embedding_size: int,
                  byol_base_lr: float = 0.032,
+                 byol_wd: float = 5e-4,
+                 byol_ema: float = 0.99,
                  loki: bool = False, loki_fc_size: int = 1024,
                  loki_num_kernels: int = 3,
                  dataset: str = "cifar10", classes_per_client: int = 2,
@@ -232,7 +237,11 @@ class FedClient(fl.client.NumPyClient):
                  orchestra_n_global: int = 64,
                  orchestra_memory_size: int = 2048,
                  orchestra_temperature: float = 0.1,
-                 orchestra_ema: float = 0.99):
+                 orchestra_ema: float = 0.99,
+                 norm: str = "bn",
+                 norm_init: bool = False,
+                 public_dataset: str = "none",
+                 public_batch: int = 128):
         self.cid          = int(cid)
         self.local_epochs = local_epochs
         # Rounds this client will participate in. fraction_fit=1.0 means every
@@ -309,11 +318,19 @@ class FedClient(fl.client.NumPyClient):
         # _build_or_get_models / _MODEL_CACHE and SimpleBYOL.release_gpu.
         self.use_compile = bool(use_compile)
         self.example_dp = None
+        self.norm = parse_norm(norm)
         if self.dp_mode == "example":
             if ssl_method != "byol":
                 raise ValueError(
                     "DP_MODE=example applies per-example DP-SGD to the BYOL loss only. "
                     f"SSL_METHOD={ssl_method!r} is not supported."
+                )
+            if self.norm == "gn":
+                raise ValueError(
+                    "NORM=gn is not covered by the per-example clip. GroupNorm's "
+                    "affine scale and shift would be left out of the sensitivity "
+                    "bound, so the epsilon would not hold. The fit test is "
+                    "NORM=gn with DP_MODE=0."
                 )
             # Per-example clipping registers autograd hooks. torch.compile
             # (dynamic=False, fixed batch) does not keep those hooks.
@@ -364,6 +381,37 @@ class FedClient(fl.client.NumPyClient):
             )
             _DATA_CACHE[cache_key] = data_obj
         self.train_loader, self.val_loader = data_obj.get_loaders()
+        # Davody et al. (arXiv:2006.10919) public reference block, built once per
+        # process and shared by every round. Only valid with per-example DP, and it
+        # requires BatchNorm (a GroupNorm encoder has no batch statistics to fix).
+        self.public_source = None
+        key = str(public_dataset or "").strip().lower()
+        if key not in ("", "none", "off", "0"):
+            if self.dp_mode != "example":
+                raise ValueError(
+                    "PUBLIC_DATASET only applies to DP_MODE=example: it supplies the "
+                    "fixed statistics that make per-example gradients well defined."
+                )
+            if self.norm != "bn":
+                raise ValueError(
+                    f"PUBLIC_DATASET needs NORM=bn, got {self.norm}: a batch-independent "
+                    "normalisation has no batch statistics for the block to stabilise."
+                )
+            from utils.public_dp import PublicBatchSource, build_public_batch
+            # The public block must match the PRIVATE input geometry, because it is
+            # concatenated onto the private lot and shares BatchNorm statistics with
+            # it. That is derived from the private dataset, not from the public one.
+            _private_img = 64 if dataset == "tiny_imagenet" else 32
+            _pub = build_public_batch(
+                dataset=key, size=public_batch, img_size=_private_img,
+                data_dir="./data", device=DEVICE,
+            )
+            if _pub is not None:
+                self.public_source = PublicBatchSource(_pub)
+                if self.cid == 0:
+                    print(f"[DP-PUBLIC] M={_pub.shape[0]} public images from "
+                          f"{key} at {_pub.shape[-1]}px (feeds BatchNorm, excluded "
+                          f"from the loss)", flush=True)
         if self.dp_mode == "example":
             self._setup_example_dp(batch_size)
 
@@ -377,7 +425,31 @@ class FedClient(fl.client.NumPyClient):
             loki_image_shape=loki_image_shape,
             use_compile=self.use_compile,
             ssl_method=ssl_method,
+            norm=self.norm,
         )
+        # Richemond et al. Sec. 3.2 BN-statistics initialisation. NOT private on
+        # its own: it reads this client's private batch. Only meaningful for
+        # NORM=gn (a BatchNorm model gets these statistics for free). See
+        # utils/architectures.init_norm_from_batchnorm for the privacy note.
+        if norm_init and self.norm == "gn":
+            # The trainer moves these to DEVICE later; do it now so the measured
+            # statistics and the folded GN affine live on one device (mixing
+            # CPU parameters with CUDA activations breaks torch.compile).
+            model.to(DEVICE)
+            if predictor is not None:
+                predictor.to(DEVICE)
+            info = init_norm_from_batchnorm(
+                model, predictor, self.train_loader, DEVICE, max_batches=10,
+            )
+            if self.cid == 0 and info:
+                print(f"[NORM-INIT] cid0 Sec.3.2 init: layers={info['layers']} "
+                      f"batches={info['batches']} (data-dependent, NOT private)",
+                      flush=True)
+            # The target encoder is the EMA of the online one; mirror the init so
+            # the very first EMA update does not pull it back toward the
+            # uninitialised scale.
+            if ema is not None and info:
+                ema.load_state_dict(model.state_dict(), strict=False)
         if ssl_method == "orchestra":
             orchestra_lr = orchestra_base_lr * batch_size / 256
             self.trainer = SimpleOrchestra(
@@ -405,7 +477,8 @@ class FedClient(fl.client.NumPyClient):
                 target_encoder=ema,
                 predictor=predictor,
                 lr=byol_lr,
-                moving_average_decay=0.99,
+                moving_average_decay=byol_ema,
+                weight_decay=byol_wd,
                 use_ema=True,
                 local_epochs=local_epochs,
                 dataset_len=len(self.train_loader),
@@ -413,6 +486,7 @@ class FedClient(fl.client.NumPyClient):
                 persist_models=self.use_compile,
                 use_async_save=self.use_async_save,
                 example_dp=self.example_dp,
+                public_source=getattr(self, "public_source", None),
             )
 
     def _setup_example_dp(self, batch_size: int) -> None:
@@ -485,6 +559,11 @@ class FedClient(fl.client.NumPyClient):
             noise_multiplier=self.example_z,
             calibrate=self.dp_calibrate,
             lot_size=lot,
+            # Public reference block (Davody et al.): these rows ride along in the
+            # forward for BatchNorm but are outside the private release, so the norm
+            # machinery must not include them.
+            public_prefix=(0 if self.public_source is None
+                           else len(self.public_source)),
         )
 
     def _log_example_dp(self, stats=None) -> None:

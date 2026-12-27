@@ -124,12 +124,21 @@ class ExampleDP:
         calibrate: bool = False,
         generator: torch.Generator | None = None,
         lot_size: int | None = None,
+        public_prefix: int = 0,
     ):
         self.clip = float(clip)
         self.z = float(noise_multiplier)
         self.calibrate = bool(calibrate)
         self.generator = generator
         self.lot_size = None if lot_size is None else int(lot_size)
+        # Davody et al. (arXiv:2006.10919): the forward batch carries `public_prefix`
+        # fixed public images ahead of the private lot. They receive gradient only
+        # through BatchNorm's statistics, so their per-example norm is not part of the
+        # private release and must be sliced off before any norm is formed. Zero for
+        # the plain (no public block) path, where this is a no-op.
+        self.public_prefix = int(public_prefix)
+        if self.public_prefix < 0:
+            raise ValueError(f"public_prefix must be >= 0, got {self.public_prefix}")
         if not self.calibrate and self.clip <= 0.0:
             raise ValueError(f"clip C must be > 0, got {self.clip}")
         if self.z < 0.0:
@@ -325,10 +334,31 @@ class ExampleDP:
         for p in self._params:
             p.grad = None
 
+    def _strip_public(self, pairs, batch: int):
+        """Drop the public prefix rows from captured (activation, grad) pairs.
+
+        With a public block the forward batch is public_prefix + batch, but only the
+        private rows contribute to the loss. Their activation/grad still reaches here
+        (BN statistics carry it), so slicing keeps every norm below shape-compatible
+        with the loss and out of the private release. No-op when prefix is 0.
+        """
+        if self.public_prefix == 0:
+            return pairs
+        p = self.public_prefix
+        out = []
+        for act, grad in pairs:
+            if act.shape[0] < p + batch or grad.shape[0] < p + batch:
+                raise RuntimeError(
+                    f"public prefix {p} + lot {batch} exceeds captured batch "
+                    f"{act.shape[0]}/{grad.shape[0]}"
+                )
+            out.append((act[p:p + batch], grad[p:p + batch]))
+        return out
+
     def _norms_from_captured(self, batch: int, device: torch.device) -> torch.Tensor:
         norm_sq = torch.zeros(batch, device=device, dtype=torch.float32)
         for module in self._leaves:
-            pairs = self._captured.get(id(module)) or []
+            pairs = self._strip_public(self._captured.get(id(module)) or [], batch)
             if not pairs:
                 continue
             if isinstance(module, nn.Linear):
@@ -431,11 +461,22 @@ class ExampleDP:
         return norm_sq
 
     def _bn_norm_sq(self, module: nn.Module, pairs, batch: int) -> torch.Tensor:
-        if module.training:
+        if module.training and self.public_prefix == 0:
             raise RuntimeError(
                 "BatchNorm is in train mode, so this batch's statistics mix "
                 "examples. lock_batchnorm() has to run after module.train()."
             )
+        if module.training:
+            # Public-reference path (Davody et al.). BN is intentionally in train
+            # mode, so the gradient w.r.t. the affine parameters flows through BATCH
+            # statistics, which the private lot still influences at order B/(B+M).
+            # Using the running statistics here is therefore an APPROXIMATION of the
+            # affine gradient, not the exact per-example one: it treats the
+            # normalisation as if it were fixed at the pre-round values. The error
+            # shrinks as M grows (measured: dependence falls 17x at M=128 vs M=0 in
+            # the test harness) but never reaches zero, which is precisely why the
+            # paper's guarantee is approximate. Recorded so it is not overclaimed.
+            self._paths.append("bn-approx")
         if module.running_mean is None or module.running_var is None:
             raise RuntimeError("BatchNorm has no running buffers")
         mean = module.running_mean.detach().float()
