@@ -315,7 +315,7 @@ def init_norm_from_batchnorm(model: nn.Module, predictor: nn.Module | None,
 
 def build_models(emb_dim=2048, loki=False, loki_image_shape=(3, 32, 32),
                  loki_fc_size=1024, loki_num_kernels=3, ssl_method="byol",
-                 norm="bn"):
+                 norm="bn", weight_std=None):
     """
     Build the SSL encoders (and the BYOL predictor). When `loki=True` the
     encoders are wrapped so a LOKI attack module (conv identity-map + 2 FC
@@ -337,11 +337,14 @@ def build_models(emb_dim=2048, loki=False, loki_image_shape=(3, 32, 32),
              weight standardization on the encoder and predictor conv/linear
              layers. The stored weights stay raw; the forward standardizes them.
              The LOKI module is not standardized. Checkpoints are not
-             interchangeable with "bn".
+             interchangeable with "bn". Pass weight_std=False to keep GroupNorm
+             without that rewrite, which per-example DP needs.
     """
     if ssl_method not in ("byol", "orchestra"):
         raise ValueError(f"ssl_method must be 'byol' or 'orchestra', got {ssl_method!r}")
     norm = parse_norm(norm)
+    if weight_std is None:
+        weight_std = norm == "gn"
     projector = "orchestra" if ssl_method == "orchestra" else "byol"
     enc_emb = ORCHESTRA_PROJ_DIM if ssl_method == "orchestra" else emb_dim
 
@@ -349,9 +352,11 @@ def build_models(emb_dim=2048, loki=False, loki_image_shape=(3, 32, 32),
         if loki:
             return LokiEncoder(
                 enc_emb, loki_image_shape, loki_fc_size, loki_num_kernels,
-                projector=projector, norm=norm,
+                projector=projector, norm=norm, weight_std=weight_std,
             )
-        return ResNet18Projv3(emb_dim=enc_emb, projector=projector, norm=norm)
+        return ResNet18Projv3(
+            emb_dim=enc_emb, projector=projector, norm=norm, weight_std=weight_std,
+        )
 
     EMA = make_encoder()
     model = make_encoder()
@@ -364,7 +369,7 @@ def build_models(emb_dim=2048, loki=False, loki_image_shape=(3, 32, 32),
             nn.Linear(4096, emb_dim),
             #nn.BatchNorm1d(emb_dim, affine=False)
             )
-    if norm == "gn":
+    if weight_std:
         # Encoder standardization happens inside ResNet18Projv3. The predictor
         # is built here, and the LOKI module is not part of either.
         apply_weight_standardization(predictor)
@@ -432,9 +437,11 @@ class projection_MLP_orchestra(nn.Module):
 
 
 class ResNet18Projv3(nn.Module):
-    def __init__(self, emb_dim=2048, projector="byol", norm="bn"):
+    def __init__(self, emb_dim=2048, projector="byol", norm="bn", weight_std=None):
         super().__init__()
         norm = parse_norm(norm)
+        if weight_std is None:
+            weight_std = norm == "gn"
         self.norm = norm
         self.backbone = CIFARResNet18Backbone(norm=norm)
         if projector == "orchestra":
@@ -449,7 +456,7 @@ class ResNet18Projv3(nn.Module):
                 nn.ReLU(inplace=True),
                 nn.Linear(4096, emb_dim),
             )
-        if norm == "gn":
+        if weight_std:
             apply_weight_standardization(self)
 
     def forward(self, x, normalize=False):
@@ -479,10 +486,12 @@ class LokiEncoder(nn.Module):
     """
 
     def __init__(self, emb_dim=2048, image_shape=(3, 32, 32), fc_size=1024,
-                 num_kernels=3, projector="byol", norm="bn"):
+                 num_kernels=3, projector="byol", norm="bn", weight_std=None):
         super().__init__()
         self.loki = LokiModule(image_shape, fc_size, num_kernels, fedavg=True)
-        self.net = ResNet18Projv3(emb_dim=emb_dim, projector=projector, norm=norm)
+        self.net = ResNet18Projv3(
+            emb_dim=emb_dim, projector=projector, norm=norm, weight_std=weight_std,
+        )
 
     def forward(self, x, normalize=False):
         return self.net(self.loki(x, residual=True), normalize=normalize)

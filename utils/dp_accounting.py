@@ -133,16 +133,22 @@ def noise_std_for_eps(eps: float, delta: float, rounds: int, clip: float) -> flo
 # Example-level accountant: Poisson-subsampled Gaussian (RDP)
 # ---------------------------------------------------------------------------
 #
-# One local step releases the sum of per-example clipped gradients. That query
-# has L2 sensitivity C (add/remove one example; a clipped gradient has norm at
-# most C). The noise multiplier z is the std of the Gaussian in units of C, so
-# the sum is noised by N(0, (z C)^2 I). Dividing by the lot size is
-# post-processing and is not a second query.
+# One local step is one Poisson lot. Every trainable leaf is clipped to the
+# same radius C. With K such leaves the concatenated per-example gradient has
+# L2 sensitivity C * sqrt(K) (add/remove one example). The K layer sums, each
+# noised by N(0, (z_joint * sqrt(K) * C)^2 I), are identically one subsampled
+# Gaussian release of that concatenated query with noise multiplier z_joint.
+# Dividing by the lot size is post-processing and is not a second query.
 #
-# The lot is the client's existing minibatch. It is accounted as Poisson
-# subsampling with rate q = batch_size / client_dataset_size (0.0256 for a
-# batch of 256 out of 10,000). Composition is over every local step of every
-# round, not once per round.
+# The K layers share one Poisson draw: an example is in every layer or in
+# none. Treating those K releases as K independent subsampled Gaussians, and
+# composing T * K steps, is invalid and undercounts epsilon. The accountant's
+# step count is the number of lots T, not T * K.
+#
+# The lot is a Poisson sample of the client's dataset at rate
+# q = expected_lot / client_dataset_size (0.0256 for a lot of 256 out of
+# 10,000). Composition is over every local step of every round, not once per
+# round.
 #
 # RDP of the sampled Gaussian is Mironov, Talwar, Zhang (arXiv:1908.10530),
 # converted to (eps, delta) with Balle et al. 2020, Theorem 21 — the same
@@ -358,6 +364,20 @@ def noise_multiplier_for_subsampled_gaussian(
     return z
 
 
+def layer_noise_multiplier(z_joint: float, n_layers: int) -> float:
+    """Per-layer Gaussian multiplier for K uniformly clipped leaves.
+
+    Independent noise N(0, (z_layer C)^2 I) on each layer sum, with
+    z_layer = z_joint * sqrt(K), is one Gaussian of multiplier z_joint on
+    the concatenated query of sensitivity C * sqrt(K).
+    """
+    if n_layers < 1:
+        raise ValueError(f"n_layers must be >= 1, got {n_layers}")
+    if z_joint < 0.0:
+        raise ValueError(f"noise multiplier must be >= 0, got {z_joint}")
+    return float(z_joint) * math.sqrt(n_layers)
+
+
 def eps_for_noise_std(sigma: float, delta: float, rounds: int, clip: float) -> float:
     """Inverse of `noise_std_for_eps`: the eps a given noise std actually buys.
 
@@ -446,6 +466,49 @@ if __name__ == "__main__":
     )
     assert z30_again == z30
 
+    # 7. Joint Poisson accounting. K layers on one lot share one subsample
+    #    draw, so they are one release of sensitivity C*sqrt(K), not K
+    #    independent subsampled Gaussians. Solving z on T*K steps for
+    #    eps=30 at K=49, q=256/10000, T=19500 returns z≈5.66. Using that
+    #    z as the per-layer multiplier leaves joint multiplier z/sqrt(K)
+    #    and actual joint epsilon ≈ 52.8 under the tight orders used here
+    #    (≈ 56.4 at alpha=2), well above 30. The same invalid solve for
+    #    eps=8 realises about 8.55. The valid solver uses T lots and
+    #    z_layer = z_joint * sqrt(K).
+    k_joint = 49
+    t_joint = 19500
+    z_bad30 = noise_multiplier_for_subsampled_gaussian(
+        30.0, 1e-5, t_joint * k_joint, q_hist,
+    )
+    assert 5.64 < z_bad30 < 5.68, z_bad30
+    eps_bad30, _ = subsampled_gaussian_epsilon(
+        q_hist, z_bad30 / math.sqrt(k_joint), t_joint, 1e-5,
+    )
+    assert 52.0 < eps_bad30 < 54.0, eps_bad30
+    eps_bad30_a2, _ = subsampled_gaussian_epsilon(
+        q_hist, z_bad30 / math.sqrt(k_joint), t_joint, 1e-5, orders=[2.0],
+    )
+    assert 56.0 < eps_bad30_a2 < 57.0, eps_bad30_a2
+    z_bad8 = noise_multiplier_for_subsampled_gaussian(
+        8.0, 1e-5, t_joint * k_joint, q_hist,
+    )
+    eps_bad8, _ = subsampled_gaussian_epsilon(
+        q_hist, z_bad8 / math.sqrt(k_joint), t_joint, 1e-5,
+    )
+    assert 8.4 < eps_bad8 < 8.7, eps_bad8
+    z_joint30 = noise_multiplier_for_subsampled_gaussian(
+        30.0, 1e-5, t_joint, q_hist,
+    )
+    z_layer30 = layer_noise_multiplier(z_joint30, k_joint)
+    assert abs(z_layer30 - z_joint30 * math.sqrt(k_joint)) < 1e-12
+    back_joint, _ = subsampled_gaussian_epsilon(q_hist, z_joint30, t_joint, 1e-5)
+    assert abs(back_joint - 30.0) / 30.0 < 1e-3, (z_joint30, back_joint)
+    z_joint8 = noise_multiplier_for_subsampled_gaussian(
+        8.0, 1e-5, t_joint, q_hist,
+    )
+    back8, _ = subsampled_gaussian_epsilon(q_hist, z_joint8, t_joint, 1e-5)
+    assert abs(back8 - 8.0) / 8.0 < 1e-3, (z_joint8, back8)
+
     print("dp_accounting: self-checks passed\n")
     print(f"{'eps':>10} {'mu_total':>10} {'z':>12} {'sigma/C':>12}")
     for eps in (1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6):
@@ -459,4 +522,13 @@ if __name__ == "__main__":
     print(
         f"sampled Gaussian tight prefix: eps={eps_tight:.4f} alpha={alpha_tight} "
         f"full-horizon z(eps=30)={z30:.4f} z(eps=10)={z10:.4f}"
+    )
+    print(
+        f"invalid T*K solve: z={z_bad30:.4f} actual joint eps={eps_bad30:.4f} "
+        f"(alpha=2 {eps_bad30_a2:.4f}, eps=30); z={z_bad8:.4f} "
+        f"actual joint eps={eps_bad8:.4f} (eps=8)"
+    )
+    print(
+        f"joint T-lot solve: z_joint(eps=30)={z_joint30:.4f} "
+        f"z_layer={z_layer30:.4f} z_joint(eps=8)={z_joint8:.4f}"
     )

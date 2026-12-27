@@ -34,7 +34,9 @@ DP_EPS             = float(os.getenv("DP_EPS", "10.0"))
 DP_DELTA           = float(os.getenv("DP_DELTA", "1e-5"))
 _dp_clip_env = os.getenv("DP_CLIP")
 if DP_MODE == "example" and (_dp_clip_env is None or _dp_clip_env.strip() == ""):
-    DP_CLIP = 0.04
+    # Per-layer clip radius. Every trainable leaf uses this same C.
+    # DP_CALIBRATE=1 logs the realised per-layer norms.
+    DP_CLIP = 1.0
 else:
     DP_CLIP = float("1e6" if _dp_clip_env is None or _dp_clip_env.strip() == "" else _dp_clip_env)
 DP_CALIBRATE       = os.getenv("DP_CALIBRATE", "0") == "1"  # unperturbed norm logging, NOT private
@@ -64,7 +66,12 @@ if BYOL_WD < 0.0:
     raise ValueError(f"BYOL_WD must be >= 0, got {BYOL_WD}")
 
 SSL_METHOD         = os.getenv("SSL_METHOD", "byol")  # "byol" | "orchestra"
-NORM               = norm_from_env()  # "bn" (default) | "gn"
+# Example-level DP needs batch-independent normalisation. Unset NORM therefore
+# selects GroupNorm for DP_MODE=example and BatchNorm otherwise.
+if DP_MODE == "example" and os.getenv("NORM", "").strip() == "":
+    NORM = "gn"
+else:
+    NORM = norm_from_env()  # "bn" (default) | "gn"
 # Richemond et al. Sec. 3.2 BN-statistics init for the GN+WS model. Reads the
 # private batch, so a run using it is NOT private unless the init is accounted
 # for. Off by default; only applies when NORM=gn.
@@ -202,6 +209,7 @@ _tmp, _ema, tmp_pred = build_models(
     emb_dim=EMBEDDING_SIZE, loki=LOKI_ATTACK, loki_image_shape=_image_shape,
     loki_fc_size=LOKI_FC_SIZE, loki_num_kernels=LOKI_NUM_KERNELS,
     ssl_method=SSL_METHOD, norm=NORM,
+    weight_std=(False if DP_MODE == "example" else None),
 )
 if tmp_pred is None:
     init_nds = sd_float_arrays(_tmp)

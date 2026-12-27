@@ -19,11 +19,12 @@ from utils.architectures import (
 from BYOL import SimpleBYOL
 from orchestra import SimpleOrchestra, pack_centroids, unpack_centroids
 from utils.dp_accounting import (
+    layer_noise_multiplier,
     noise_multiplier_for_subsampled_gaussian,
     noise_std_for_eps,
     subsampled_gaussian_epsilon,
 )
-from utils.example_dp import ExampleDP
+from utils.example_dp import ExampleDP, count_clip_layers
 import pickle
 
 # DP_MODE values. "1" stays the client-wise clip+noise mechanism so existing
@@ -155,7 +156,8 @@ _MODEL_CACHE = {}
 def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
                          loki_fc_size: int, loki_num_kernels: int,
                          loki_image_shape, use_compile: bool,
-                         ssl_method: str = "byol", norm: str = "bn"):
+                         ssl_method: str = "byol", norm: str = "bn",
+                         weight_std: bool | None = None):
     """Return the (online, target, predictor-or-None) triple for this architecture.
 
     With use_compile the triple is built + compiled once per process and reused
@@ -165,11 +167,11 @@ def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
         return build_models(
             emb_dim=embedding_size, loki=loki, loki_image_shape=loki_image_shape,
             loki_fc_size=loki_fc_size, loki_num_kernels=loki_num_kernels,
-            ssl_method=ssl_method, norm=norm,
+            ssl_method=ssl_method, norm=norm, weight_std=weight_std,
         )
 
     key = (dataset, embedding_size, loki, loki_fc_size, loki_num_kernels,
-           ssl_method, norm)
+           ssl_method, norm, weight_std)
     triple = _MODEL_CACHE.get(key)
     if triple is None:
         # Drop any resident triple for a different arch first so we never hold two
@@ -178,7 +180,7 @@ def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
         model, ema, predictor = build_models(
             emb_dim=embedding_size, loki=loki, loki_image_shape=loki_image_shape,
             loki_fc_size=loki_fc_size, loki_num_kernels=loki_num_kernels,
-            ssl_method=ssl_method, norm=norm,
+            ssl_method=ssl_method, norm=norm, weight_std=weight_std,
         )
         # Compile IN PLACE (nn.Module.compile) rather than reassigning to a
         # torch.compile(...) wrapper: in place keeps the same object, class and
@@ -261,10 +263,13 @@ class FedClient(fl.client.NumPyClient):
         #     that layer's expected SNR_obs equals dp_snr (dB). See
         #     _apply_layer_noise. This scale follows the observed update, so
         #     it is not an (eps, delta) guarantee.
-        #   example — per-example DP-SGD on every local BYOL step. The
-        #     minibatch is the Poisson lot. BatchNorm stays on fixed buffers.
-        #     One L2 ball clips each example, then the subsampled Gaussian
-        #     mechanism noises the sum. The upload is not noised again.
+        #   example — per-example DP-SGD on every local BYOL step. Each lot
+        #     is a Poisson sample. GroupNorm keeps examples independent.
+        #     Every trainable leaf is clipped to the same radius C. The K
+        #     layer sums share that lot's Poisson draw, so they are one
+        #     joint subsampled-Gaussian release of sensitivity C*sqrt(K).
+        #     Each layer is noised with multiplier z_joint*sqrt(K). The
+        #     upload is not noised again.
         # Passing dp=True with dp_mode left unset keeps the client mechanism.
         if dp_mode is None:
             dp_mode = "client" if dp else "off"
@@ -325,16 +330,18 @@ class FedClient(fl.client.NumPyClient):
                     "DP_MODE=example applies per-example DP-SGD to the BYOL loss only. "
                     f"SSL_METHOD={ssl_method!r} is not supported."
                 )
-            if self.norm == "gn":
+            if norm_init:
                 raise ValueError(
-                    "NORM=gn is not covered by the per-example clip. GroupNorm's "
-                    "affine scale and shift would be left out of the sensitivity "
-                    "bound, so the epsilon would not hold. The fit test is "
-                    "NORM=gn with DP_MODE=0."
+                    "NORM_INIT reads the private batch and is not part of the "
+                    "per-example DP release. Leave NORM_INIT=0 for DP_MODE=example."
                 )
             # Per-example clipping registers autograd hooks. torch.compile
             # (dynamic=False, fixed batch) does not keep those hooks.
             self.use_compile = False
+        # Weight standardization stores a raw weight and convolves with a
+        # standardized copy. Ghost clipping sees the raw parameter, so DP uses
+        # GroupNorm without that rewrite.
+        self.weight_std = self.norm == "gn" and self.dp_mode != "example"
         # Overlap the ~2.25 GB per-client model save with the next client's
         # load+train by writing it on a background thread (trainer.save).
         self.use_async_save = bool(use_async_save)
@@ -412,9 +419,11 @@ class FedClient(fl.client.NumPyClient):
                     print(f"[DP-PUBLIC] M={_pub.shape[0]} public images from "
                           f"{key} at {_pub.shape[-1]}px (feeds BatchNorm, excluded "
                           f"from the loss)", flush=True)
-        if self.dp_mode == "example":
-            self._setup_example_dp(batch_size)
-
+        if self.dp_mode == "example" and self.norm == "bn" and self.public_source is None:
+            raise ValueError(
+                "DP_MODE=example with NORM=bn requires PUBLIC_DATASET. "
+                "The default DP normalisation is NORM=gn."
+            )
         loki_image_shape = (3, 64, 64) if dataset == "tiny_imagenet" else (3, 32, 32)
         model, ema, predictor = _build_or_get_models(
             dataset=dataset,
@@ -426,6 +435,7 @@ class FedClient(fl.client.NumPyClient):
             use_compile=self.use_compile,
             ssl_method=ssl_method,
             norm=self.norm,
+            weight_std=self.weight_std,
         )
         # Richemond et al. Sec. 3.2 BN-statistics initialisation. NOT private on
         # its own: it reads this client's private batch. Only meaningful for
@@ -450,6 +460,8 @@ class FedClient(fl.client.NumPyClient):
             # uninitialised scale.
             if ema is not None and info:
                 ema.load_state_dict(model.state_dict(), strict=False)
+        if self.dp_mode == "example":
+            self._setup_example_dp(batch_size, model, predictor)
         if ssl_method == "orchestra":
             orchestra_lr = orchestra_base_lr * batch_size / 256
             self.trainer = SimpleOrchestra(
@@ -489,13 +501,17 @@ class FedClient(fl.client.NumPyClient):
                 public_source=getattr(self, "public_source", None),
             )
 
-    def _setup_example_dp(self, batch_size: int) -> None:
+    def _setup_example_dp(self, batch_size: int, model, predictor) -> None:
         """Calibrate z from the full horizon and build the per-step mechanism.
 
-        q and the step count come from this client's loader. Non-IID shards
+        q and the lot count come from this client's loader. Non-IID shards
         are not all the same size, and drop_last makes the step count
         floor(N / B). The horizon is total_rounds, not a truncated SIM_ROUNDS:
-        fewer executed rounds spend strictly less than the budget z was built for.
+        fewer executed rounds spend strictly less than the budget z was built
+        for. Each local step is one Poisson lot. The K clipped leaves share
+        that draw, so the accountant composes over T lots of one joint
+        Gaussian with sensitivity C*sqrt(K), not over T*K independent
+        subsampled Gaussians.
         """
         n = len(self.train_loader.dataset)
         steps_per_epoch = len(self.train_loader)
@@ -510,12 +526,17 @@ class FedClient(fl.client.NumPyClient):
                 f"DP_MODE=example lot size {lot} does not fit a dataset of {n}"
             )
         q = float(lot) / float(n)
+        n_layers = count_clip_layers(model, predictor)
+        if n_layers < 1:
+            raise ValueError("DP_MODE=example found no trainable layers to clip")
         steps = self.total_rounds * self.local_epochs * steps_per_epoch
         self.example_n = n
         self.example_batch = lot
         self.example_q = q
         self.example_steps = steps
+        self.example_layers = n_layers
         if self.dp_calibrate:
+            self.example_z_joint = 0.0
             self.example_z = 0.0
             self.example_eps = float("nan")
             self.example_alpha = float("nan")
@@ -531,15 +552,17 @@ class FedClient(fl.client.NumPyClient):
             )
             if announce:
                 print(
-                    f"[DP-EXAMPLE] accounting subsampled Gaussian over {steps} steps "
-                    f"q={q:.6g} eps={self.dp_eps:g} delta={self.dp_delta:g}",
+                    f"[DP-EXAMPLE] accounting joint subsampled Gaussian over {steps} lots "
+                    f"q={q:.6g} eps={self.dp_eps:g} delta={self.dp_delta:g} "
+                    f"layers={n_layers}",
                     flush=True,
                 )
-            self.example_z = noise_multiplier_for_subsampled_gaussian(
+            self.example_z_joint = noise_multiplier_for_subsampled_gaussian(
                 self.dp_eps, self.dp_delta, steps, q,
             )
+            self.example_z = layer_noise_multiplier(self.example_z_joint, n_layers)
             proved, alpha = subsampled_gaussian_epsilon(
-                q, self.example_z, steps, self.dp_delta,
+                q, self.example_z_joint, steps, self.dp_delta,
             )
             self.example_eps = float(proved)
             self.example_alpha = float(alpha)
@@ -548,10 +571,11 @@ class FedClient(fl.client.NumPyClient):
                 noise = self.example_z * self.dp_clip / lot
                 print(
                     f"[DP-EXAMPLE] q={q:.6g} N={n} batch={lot} steps={steps} "
-                    f"C={self.dp_clip:g} z={self.example_z:.6g} "
+                    f"layers={n_layers} C={self.dp_clip:g} "
+                    f"z_joint={self.example_z_joint:.6g} z_layer={self.example_z:.6g} "
                     f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
                     f"grad_noise_std={noise:.6g} "
-                    "bn=fixed_0_1 one_clip sensitivity=C",
+                    f"norm={self.norm} poisson=1 sensitivity=C*sqrt(K)",
                     flush=True,
                 )
         self.example_dp = ExampleDP(
@@ -561,9 +585,11 @@ class FedClient(fl.client.NumPyClient):
             lot_size=lot,
             # Public reference block (Davody et al.): these rows ride along in the
             # forward for BatchNorm but are outside the private release, so the norm
-            # machinery must not include them.
+            # machinery must not include them. The prefix is the public block size M.
             public_prefix=(0 if self.public_source is None
                            else len(self.public_source)),
+            poisson=True,
+            sample_rate=q,
         )
 
     def _log_example_dp(self, stats=None) -> None:
@@ -575,8 +601,12 @@ class FedClient(fl.client.NumPyClient):
                 "max": float("nan"),
                 "clip_frac": 0.0,
                 "n": 0,
+                "layer_median": float("nan"),
+                "layer_p90": float("nan"),
+                "layer_max": float("nan"),
             }
         z = self.example_z
+        z_joint = self.example_z_joint
         clip = self.dp_clip
         lot = self.example_batch
         noise = z * clip / lot
@@ -585,20 +615,27 @@ class FedClient(fl.client.NumPyClient):
             print(
                 f"[DP-CAL] r{rnd} example |g| median={stats['median']:.4g} "
                 f"p90={stats['p90']:.4g} max={stats['max']:.4g} n={stats['n']} "
+                f"layer_median={stats['layer_median']:.4g} "
+                f"layer_p90={stats['layer_p90']:.4g} "
+                f"layer_max={stats['layer_max']:.4g} "
                 f"C={clip:g} would_clip={stats['clip_frac']:.3f} "
                 f"q={self.example_q:.6g} N={self.example_n} steps={self.example_steps} "
+                f"layers={self.example_layers} "
                 "(no clip, no noise; not private)",
                 flush=True,
             )
             return
         print(
             f"[DP-EXAMPLE] r{rnd} q={self.example_q:.6g} N={self.example_n} "
-            f"batch={lot} steps={self.example_steps} C={clip:g} z={z:.6g} "
+            f"batch={lot} steps={self.example_steps} layers={self.example_layers} "
+            f"C={clip:g} z_joint={z_joint:.6g} z_layer={z:.6g} "
             f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
             f"grad_noise_std={noise:.6g} "
             f"median={stats['median']:.4g} p90={stats['p90']:.4g} "
             f"max={stats['max']:.4g} clip_frac={stats['clip_frac']:.3f} "
-            f"n={stats['n']} bn=fixed_0_1 one_clip sensitivity=C",
+            f"layer_median={stats['layer_median']:.4g} "
+            f"layer_p90={stats['layer_p90']:.4g} "
+            f"n={stats['n']} norm={self.norm} poisson=1 sensitivity=C*sqrt(K)",
             flush=True,
         )
 
@@ -804,8 +841,8 @@ class FedClient(fl.client.NumPyClient):
     def _apply_layer_noise(self, updates, global_params):
         """Per-layer additive Gaussian at a target SNR_obs.
 
-        A layer is one module. loki.fc1.weight and loki.fc1.bias are a single
-        vector y, not two. For that concatenated update draw one
+        A layer is one module: a weight and its bias are one vector y, not
+        two. For that concatenated update draw one
             e ~ N(0, sigma^2 I),  sigma^2 = ||y||^2 / (d * 10^(SNR/10))
         and add it to every coordinate of the layer, then send global + y + e.
         SNR is dp_snr, in dB. In expectation every layer, and the sum over
@@ -813,18 +850,14 @@ class FedClient(fl.client.NumPyClient):
 
             SNR_obs = 10 log10( sum_i ||y_i||^2 / sum_i ||e_i||^2 ).
 
-        sigma tracks that layer's own ||y||, so the trap and the backbone do
-        not share a scale. The scale is data-dependent: this is not an
-        (eps, delta) mechanism. A silent layer is left alone.
+        sigma tracks that layer's own ||y||. The scale is data-dependent:
+        this is not an (eps, delta) mechanism. A silent layer is left alone.
         """
         keys = self._param_keys(len(updates))
         snr_db = self.dp_snr
         out = [None] * len(updates)
         signal_sq = 0.0
         noise_sq = 0.0
-        honest_signal = 0.0
-        honest_noise = 0.0
-        trap_rows = []
         # cid 0 also checks that float32 transmission did not eat y+e.
         check_cast = self.cid == 0
         pre_sq = 0.0
@@ -857,30 +890,12 @@ class FedClient(fl.client.NumPyClient):
                 out[i] = sent
             signal_sq += ss
             noise_sq += es
-            is_trap = ("loki" in name.lower()) or ("trap" in name.lower())
-            if is_trap:
-                trap_rows.append((name, ss, es, sigma, n_coords, len(idxs)))
-            else:
-                honest_signal += ss
-                honest_noise += es
 
         if self.cid == 0:
             realized = snr_obs_db(signal_sq, noise_sq)
             print(f"r{int(self.NUM_ROUND)} dp(layer): SNR_obs target={snr_db:g} dB  "
                   f"realized={realized:.4g} dB  |update|={math.sqrt(signal_sq):.4g}  "
                   f"layers={len(group_layers(keys))}")
-            for name, ss, es, sigma, n, n_tensors in trap_rows:
-                hint = ""
-                if name == "fc1" or name.endswith(".fc1"):
-                    hint = "  (fc1.weight fragment noise std ~= sigma/m_fired)"
-                print(f"r{int(self.NUM_ROUND)} dp(layer): trap {name}  "
-                      f"|y|={math.sqrt(ss):.4g}  sigma={sigma:.4g}  d={n}  "
-                      f"tensors={n_tensors}  snr={snr_obs_db(ss, es):.4g} dB"
-                      f"{hint}")
-            if honest_signal > 0.0:
-                print(f"r{int(self.NUM_ROUND)} dp(layer): honest SNR_obs="
-                      f"{snr_obs_db(honest_signal, honest_noise):.4g} dB  "
-                      f"|y|={math.sqrt(honest_signal):.4g}")
             pre_n = math.sqrt(pre_sq)
             post_n = math.sqrt(post_sq)
             if pre_n > 0.0 and post_n < 0.99 * pre_n:
@@ -894,48 +909,17 @@ class FedClient(fl.client.NumPyClient):
         return out
 
     def _report_calibration(self, updates, total_norm):
-        """Report what a flat clip would be bounding, and what it would cost.
-
-        The decisive number is `honest |update|` vs the total: flat clipping scales
-        the WHOLE vector by C/||u||, so whatever fraction of the norm the LOKI trap
-        owns is the factor by which the honest weights get crushed for free. If the
-        trap owns essentially all of it, no C both bounds sensitivity and leaves the
-        real model trainable, and that is a property of the attack, not of the
-        accounting.
-        """
-        # Name the arrays: get_parameters() is encoder state-dict floats followed by
-        # predictor state-dict floats, so the same key order reproduces the layout.
+        """Report the update norms a flat clip would bound."""
         keys = self._param_keys(len(updates))
-
         norms = [float(np.sqrt(np.sum(u * u))) for u in updates]
-        # The trap tensors live under the encoder's LOKI module; everything else is
-        # the honest model whose training we care about preserving.
-        is_trap = [("loki" in k.lower() or "trap" in k.lower()) for k in keys]
-        honest_sq = sum(n * n for n, t in zip(norms, is_trap) if not t)
-        trap_sq = sum(n * n for n, t in zip(norms, is_trap) if t)
-        honest = float(np.sqrt(honest_sq))
-        trap = float(np.sqrt(trap_sq))
 
         print(f"\n[DP-CAL] r{int(self.NUM_ROUND)} total |update| = {total_norm:.6g}"
               f"   (NOT private: no clip, no noise applied)")
-        if any(is_trap):
-            share = 100.0 * trap_sq / (total_norm ** 2) if total_norm > 0 else 0.0
-            print(f"[DP-CAL] r{int(self.NUM_ROUND)} LOKI-trap |update| = {trap:.6g} "
-                  f"({share:.4f}% of the squared norm)   "
-                  f"honest |update| = {honest:.6g}")
-            print(f"[DP-CAL] r{int(self.NUM_ROUND)} => C = {total_norm:.4g} leaves the "
-                  f"clip inactive; C = {honest:.4g} (honest-only scale) would scale the "
-                  f"honest update by {min(1.0, honest / total_norm):.4g}")
         order = sorted(range(len(norms)), key=lambda i: norms[i], reverse=True)[:6]
         print(f"[DP-CAL] r{int(self.NUM_ROUND)} top arrays by |update|:")
         for i in order:
             print(f"[DP-CAL]     {norms[i]:>12.6g}  {str(updates[i].shape):>18}  {keys[i]}")
 
-        # Per-array update RMS distribution. Unlike the honest/trap split above this
-        # needs NO key names, so it is what a client could actually compute about its
-        # own update: the trap sits ~6 decades above every honest array in per-coord
-        # RMS. That makes the anomaly blind-DETECTABLE — which is anomaly detection,
-        # not DP, and does not rescue the clip (see DP_CLIP_CALIBRATION.md).
         rms = np.array([n / np.sqrt(u.size) for n, u in zip(norms, updates)
                         if n > 0.0 and u.size > 0])
         if rms.size:
