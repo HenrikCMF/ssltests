@@ -414,7 +414,6 @@ class SimpleBYOL:
                     # cut out of the loss, so they are not part of the private
                     # per-example gradient. The prefix length is M, not the
                     # private lot size.
-                    n_private = int(x1.shape[0])
                     if public_source is not None:
                         pub = public_source.fixed_block()
                         example_dp.public_prefix = int(pub.shape[0])
@@ -438,7 +437,7 @@ class SimpleBYOL:
                         if public_source is not None:
                             # Drop the public rows: they fed the statistics, they are
                             # not part of the private empirical risk being minimised.
-                            per = per[n_private:]
+                            per = per[example_dp.public_prefix:]
                         loss = per.mean()
 
                     # bf16 has sufficient dynamic range — no GradScaler needed.
