@@ -369,7 +369,7 @@ class ExampleDP:
                 layer_norms.append(torch.zeros(batch, device=device, dtype=torch.float32))
                 continue
             if isinstance(module, nn.Conv2d):
-                part = self._conv_norm_sq(module, raw, batch)
+                part = self._conv_clip(module, raw, batch)
                 payload = None
             else:
                 pairs = self._strip_public(raw, batch)
@@ -377,11 +377,9 @@ class ExampleDP:
             full_sq = full_sq + part
             layer_norm = torch.sqrt(part.clamp_min(0))
             layer_norms.append(layer_norm)
-            if not self.calibrate:
+            if not self.calibrate and not isinstance(module, nn.Conv2d):
                 coef = (self.clip / layer_norm.clamp_min(1e-12)).clamp(max=1)
-                if isinstance(module, nn.Conv2d):
-                    self._conv_clipped_grad(module, raw, batch, coef)
-                elif isinstance(module, nn.Linear):
+                if isinstance(module, nn.Linear):
                     self._linear_clipped_grad(module, payload, coef)
                 elif isinstance(module, (_BN_TYPES, nn.GroupNorm)):
                     self._affine_clipped_grad(module, payload, coef)
@@ -473,7 +471,8 @@ class ExampleDP:
         gout = torch.cat(gs, dim=2).contiguous()  # [Bc, Cout, T]
         return act, gout
 
-    def _conv_norm_sq(self, module: nn.Conv2d, pairs, batch: int) -> torch.Tensor:
+    def _conv_clip(self, module: nn.Conv2d, pairs, batch: int) -> torch.Tensor:
+        """Norm and, unless calibrating, clip one Conv2d leaf in a single chunk loop."""
         if module.groups != 1:
             raise RuntimeError(
                 "example DP supports Conv2d groups=1 only, "
@@ -487,31 +486,58 @@ class ExampleDP:
         has_weight = module.weight is not None and module.weight.requires_grad
         has_bias = module.bias is not None and module.bias.requires_grad
         path = None
+        weight_acc = None
+        bias_acc = None
         for start in range(0, batch, _CONV_BATCH_CHUNK):
             end = min(start + _CONV_BATCH_CHUNK, batch)
-            act, gout = self._conv_chunk(module, pairs, start, end)
-            tokens = act.shape[-1]
-            n_weight = gout.shape[1] * act.shape[1]
+            act_c, gout_c = self._conv_chunk(module, pairs, start, end)
+            tokens = act_c.shape[-1]
+            n_weight = gout_c.shape[1] * act_c.shape[1]
+            per_example = None
             if not has_weight:
                 chunk_sq = torch.zeros(end - start, device=device, dtype=torch.float32)
             elif tokens * tokens <= n_weight:
                 # Gram is the smaller temporary. Late ResNet layers land here.
                 path = "gram"
-                xx = torch.bmm(act.transpose(1, 2), act)
-                gg = torch.bmm(gout.transpose(1, 2), gout)
+                xx = torch.bmm(act_c.transpose(1, 2), act_c)
+                gg = torch.bmm(gout_c.transpose(1, 2), gout_c)
                 chunk_sq = (xx * gg).sum(dim=(1, 2))
             else:
                 # Explicit per-example weight gradient. The stem lands here:
                 # spatial tokens dwarf the 3x3 kernel.
                 path = "explicit"
-                per_example = torch.bmm(gout, act.transpose(1, 2))
+                per_example = torch.bmm(gout_c, act_c.transpose(1, 2))
                 chunk_sq = per_example.pow(2).sum(dim=(1, 2))
             if has_bias:
-                bias_g = gout.sum(dim=2)
+                bias_g = gout_c.sum(dim=2)
                 chunk_sq = chunk_sq + bias_g.pow(2).sum(dim=1)
             norm_sq[start:end] = chunk_sq
+            if self.calibrate:
+                continue
+            coef_c = (self.clip / torch.sqrt(chunk_sq.clamp_min(0)).clamp_min(1e-12)).clamp(max=1)
+            if per_example is not None:
+                chunk_w = torch.einsum("b,bok->ok", coef_c, per_example)
+                weight_acc = chunk_w if weight_acc is None else weight_acc + chunk_w
+                if has_bias:
+                    gout_c.mul_(coef_c[:, None, None])
+                    chunk_b = gout_c.sum(dim=(0, 2))
+                    bias_acc = chunk_b if bias_acc is None else bias_acc + chunk_b
+            else:
+                gout_c.mul_(coef_c[:, None, None])
+                if has_weight:
+                    chunk_w = torch.matmul(
+                        gout_c.permute(1, 0, 2).reshape(gout_c.shape[1], -1),
+                        act_c.permute(0, 2, 1).reshape(-1, act_c.shape[1]),
+                    )
+                    weight_acc = chunk_w if weight_acc is None else weight_acc + chunk_w
+                if has_bias:
+                    chunk_b = gout_c.sum(dim=(0, 2))
+                    bias_acc = chunk_b if bias_acc is None else bias_acc + chunk_b
         if path is not None:
             self._paths.append(path)
+        if not self.calibrate:
+            self._assign_grad(module.weight, weight_acc)
+            self._assign_grad(module.bias, bias_acc)
         return norm_sq
 
     def _bn_stats(self, module: nn.Module, pairs, batch: int):
@@ -612,41 +638,6 @@ class ExampleDP:
             weight_acc = torch.einsum("bto,bti->oi", gout, act)
         if module.bias is not None and module.bias.requires_grad:
             bias_acc = gout.sum(dim=(0, 1))
-        self._assign_grad(module.weight, weight_acc)
-        self._assign_grad(module.bias, bias_acc)
-
-    def _conv_clipped_grad(
-        self, module: nn.Conv2d, pairs, batch: int, coef: torch.Tensor
-    ) -> None:
-        has_weight = module.weight is not None and module.weight.requires_grad
-        has_bias = module.bias is not None and module.bias.requires_grad
-        weight_acc = None
-        bias_acc = None
-        for start in range(0, batch, _CONV_BATCH_CHUNK):
-            end = min(start + _CONV_BATCH_CHUNK, batch)
-            act_c, gout_c = self._conv_chunk(module, pairs, start, end)
-            coef_c = coef[start:end]
-            tokens = act_c.shape[-1]
-            n_weight = gout_c.shape[1] * act_c.shape[1]
-            if has_weight and tokens * tokens > n_weight:
-                per_example = torch.bmm(gout_c, act_c.transpose(1, 2))
-                chunk_w = torch.einsum("b,bok->ok", coef_c, per_example)
-                weight_acc = chunk_w if weight_acc is None else weight_acc + chunk_w
-                if has_bias:
-                    gout_c.mul_(coef_c[:, None, None])
-                    chunk_b = gout_c.sum(dim=(0, 2))
-                    bias_acc = chunk_b if bias_acc is None else bias_acc + chunk_b
-            else:
-                gout_c.mul_(coef_c[:, None, None])
-                if has_weight:
-                    chunk_w = torch.matmul(
-                        gout_c.permute(1, 0, 2).reshape(gout_c.shape[1], -1),
-                        act_c.permute(0, 2, 1).reshape(-1, act_c.shape[1]),
-                    )
-                    weight_acc = chunk_w if weight_acc is None else weight_acc + chunk_w
-                if has_bias:
-                    chunk_b = gout_c.sum(dim=(0, 2))
-                    bias_acc = chunk_b if bias_acc is None else bias_acc + chunk_b
         self._assign_grad(module.weight, weight_acc)
         self._assign_grad(module.bias, bias_acc)
 
