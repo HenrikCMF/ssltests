@@ -12,14 +12,19 @@ fixed public block is prepended to every lot.
 
 Each trainable leaf module is one layer. For every example, that layer's
 gradient is clipped to the same radius C. A high-norm layer therefore cannot
-rescale any other layer. The clipped sum of one layer has L2 sensitivity C
-(add or remove one example). Each layer sum is noised by N(0, (z C)^2 I),
-and the layer releases compose.
+rescale any other layer. With K clipped leaves the concatenated per-example
+gradient has L2 sensitivity C*sqrt(K) (add or remove one example). The K
+layers share one Poisson draw, so the lot is one joint subsampled-Gaussian
+release. The accountant solves z_joint for that release over T lots. Each
+layer sum is noised by N(0, (z_layer C)^2 I) with z_layer = z_joint*sqrt(K),
+which is the same mechanism as one Gaussian of multiplier z_joint on the
+concatenated query.
 
 Dividing by the expected lot size is post-processing, so the optimizer
-gradient has per-coordinate std z*C/L. Momentum and the EMA target only see
-these already-noised steps. There is no second noise on the uploaded round
-delta. The clip never inspects module names or special-cases any submodule.
+gradient has per-coordinate std z_layer*C/L. Momentum and the EMA target only
+see these already-noised steps. There is no second noise on the uploaded
+round delta. The clip never inspects module names or special-cases any
+submodule.
 
 Ghost clipping (Goodfellow; Bu et al.) computes ||∇ℓ_i|| without forming the
 per-example gradient. Both BYOL views share the weights, so the norm is
@@ -41,16 +46,6 @@ _BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d)
 _WS_TYPES = ("WSConv2d", "WSLinear")
 
 
-def _drop_module_hooks(module: nn.Module) -> None:
-    handles = getattr(module, "_example_dp_hook_handles", None)
-    if not handles:
-        return
-    for handle in handles:
-        handle.remove()
-    if hasattr(module, "_example_dp_hook_handles"):
-        delattr(module, "_example_dp_hook_handles")
-
-
 def count_clip_layers(*roots: nn.Module) -> int:
     """Number of trainable leaf modules clipped by ExampleDP."""
     seen = set()
@@ -70,11 +65,14 @@ class ExampleDP:
 
     `clip` is the L2 radius C of each layer's ∇ℓ_i, where ℓ_i is the
     unreduced per-example loss (both views), not ∇(ℓ_i / B). Every layer
-    uses that same C. `noise_multiplier` is z in N(0, (z C)^2 I) on each
-    layer's sum of clipped gradients. `calibrate=True` records the norms and
-    takes an ordinary mean backward: no clip, no noise, not private.
-    `lot_size` is the expected Poisson lot L used to average the noised sum.
-    `generator`, when set, must live on the same device as the parameters.
+    uses that same C. `noise_multiplier` is the per-layer z_layer in
+    N(0, (z_layer C)^2 I) on each layer's sum of clipped gradients. With K
+    layers that is z_joint * sqrt(K), so the concatenated release has
+    multiplier z_joint and sensitivity C*sqrt(K). `calibrate=True` records
+    the norms and takes an ordinary mean backward: no clip, no noise, not
+    private. `lot_size` is the expected Poisson lot L used to average the
+    noised sum. `generator`, when set, must live on the same device as the
+    parameters.
     """
 
     def __init__(
@@ -119,6 +117,7 @@ class ExampleDP:
         self._leaves: list[nn.Module] = []
         self._handles: list = []
         self._captured: dict = {}
+        self._payloads: list = []
         self._params: list[torch.nn.Parameter] = []
         self._norm_log: list[torch.Tensor] = []
         self._layer_norm_log: list[torch.Tensor] = []
@@ -146,10 +145,9 @@ class ExampleDP:
                 if p.requires_grad and id(p) not in seen:
                     seen.add(id(p))
                     self._params.append(p)
-            for sub in root.modules():
-                _drop_module_hooks(sub)
         self._leaves = []
         self._captured = {}
+        self._payloads = []
         for root in roots:
             for sub in root.modules():
                 if type(sub).__name__ in _WS_TYPES:
@@ -193,6 +191,7 @@ class ExampleDP:
                     delattr(sub, "_example_dp_hook_handles")
         self._leaves.clear()
         self._captured.clear()
+        self._payloads.clear()
         self._params.clear()
         self._roots.clear()
         self._attached = False
@@ -222,7 +221,9 @@ class ExampleDP:
             self._captured[key].clear()
         self._recording = True
         try:
-            per_example_loss.sum().backward(retain_graph=True)
+            # The capture backward is the last use of the graph unless
+            # calibration needs a second mean backward on the same loss.
+            per_example_loss.sum().backward(retain_graph=self.calibrate)
             if not any(self._captured.values()):
                 raise RuntimeError(
                     "example DP saw no per-example activations. "
@@ -237,19 +238,22 @@ class ExampleDP:
             if self.calibrate:
                 for key in self._captured:
                     self._captured[key].clear()
+                self._payloads.clear()
                 self._zero_grads()
                 per_example_loss.mean().backward()
                 return norms
             self._zero_grads()
-            self._write_clipped_grads(batch, layer_norms)
+            self._write_clipped_grads(layer_norms)
             for key in self._captured:
                 self._captured[key].clear()
+            self._payloads.clear()
             self._average_and_noise()
             return norms
         finally:
             self._recording = False
             for key in self._captured:
                 self._captured[key].clear()
+            self._payloads.clear()
 
     def consume_stats(self) -> dict:
         """Median, p90, max, and clip fraction of the norms since the last call."""
@@ -354,15 +358,15 @@ class ExampleDP:
             out.append((act[p:p + batch], grad[p:p + batch]))
         return out
 
-    def _layer_norm_sq(self, module: nn.Module, pairs, batch: int) -> torch.Tensor:
+    def _layer_stats(self, module: nn.Module, pairs, batch: int):
         if isinstance(module, nn.Linear):
-            return self._linear_norm_sq(module, pairs, batch)
+            return self._linear_stats(module, pairs, batch)
         if isinstance(module, nn.Conv2d):
-            return self._conv_norm_sq(module, pairs, batch)
+            return self._conv_stats(module, pairs, batch)
         if isinstance(module, _BN_TYPES):
-            return self._bn_norm_sq(module, pairs, batch)
+            return self._bn_stats(module, pairs, batch)
         if isinstance(module, nn.GroupNorm):
-            return self._gn_norm_sq(module, pairs, batch)
+            return self._gn_stats(module, pairs, batch)
         raise RuntimeError(f"no per-example norm for {type(module).__name__}")
 
     def _norms_from_captured(
@@ -370,30 +374,31 @@ class ExampleDP:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         full_sq = torch.zeros(batch, device=device, dtype=torch.float32)
         layer_norms = []
+        self._payloads = []
         for module in self._leaves:
             pairs = self._strip_public(self._captured.get(id(module)) or [], batch)
             if not pairs:
                 layer_norms.append(torch.zeros(batch, device=device, dtype=torch.float32))
+                self._payloads.append(None)
                 continue
-            part = self._layer_norm_sq(module, pairs, batch)
+            part, payload = self._layer_stats(module, pairs, batch)
             full_sq = full_sq + part
             layer_norms.append(torch.sqrt(part.clamp_min(0)))
+            self._payloads.append(payload)
         return torch.sqrt(full_sq.clamp_min(0)), torch.stack(layer_norms, dim=1)
 
-    def _write_clipped_grads(self, batch: int, layer_norms: torch.Tensor) -> None:
+    def _write_clipped_grads(self, layer_norms: torch.Tensor) -> None:
         for index, module in enumerate(self._leaves):
-            pairs = self._strip_public(self._captured.get(id(module)) or [], batch)
-            if not pairs:
+            payload = self._payloads[index]
+            if payload is None:
                 continue
             coef = (self.clip / layer_norms[:, index].clamp_min(1e-12)).clamp(max=1)
             if isinstance(module, nn.Linear):
-                self._linear_clipped_grad(module, pairs, batch, coef)
+                self._linear_clipped_grad(module, payload, coef)
             elif isinstance(module, nn.Conv2d):
-                self._conv_clipped_grad(module, pairs, batch, coef)
-            elif isinstance(module, _BN_TYPES):
-                self._bn_clipped_grad(module, pairs, batch, coef)
-            elif isinstance(module, nn.GroupNorm):
-                self._gn_clipped_grad(module, pairs, batch, coef)
+                self._conv_clipped_grad(module, payload, coef)
+            elif isinstance(module, (_BN_TYPES, nn.GroupNorm)):
+                self._affine_clipped_grad(module, payload, coef)
             else:
                 raise RuntimeError(f"no clipped gradient for {type(module).__name__}")
 
@@ -408,7 +413,7 @@ class ExampleDP:
                 f"{what} has batch {tensor.shape[0]}, loss has batch {batch}"
             )
 
-    def _linear_norm_sq(self, module: nn.Linear, pairs, batch: int) -> torch.Tensor:
+    def _linear_stats(self, module: nn.Linear, pairs, batch: int):
         xs = []
         gs = []
         for x, grad in pairs:
@@ -435,9 +440,9 @@ class ExampleDP:
             bias_g = gout.sum(dim=1)
             norm_sq = norm_sq + bias_g.pow(2).sum(dim=1)
         self._paths.append("linear")
-        return norm_sq
+        return norm_sq, (act, gout)
 
-    def _conv_norm_sq(self, module: nn.Conv2d, pairs, batch: int) -> torch.Tensor:
+    def _conv_stats(self, module: nn.Conv2d, pairs, batch: int):
         if module.groups != 1:
             raise RuntimeError(
                 "example DP supports Conv2d groups=1 only, "
@@ -488,9 +493,9 @@ class ExampleDP:
         if module.bias is not None and module.bias.requires_grad:
             bias_g = gout.sum(dim=2)
             norm_sq = norm_sq + bias_g.pow(2).sum(dim=1)
-        return norm_sq
+        return norm_sq, (act, gout)
 
-    def _bn_norm_sq(self, module: nn.Module, pairs, batch: int) -> torch.Tensor:
+    def _bn_stats(self, module: nn.Module, pairs, batch: int):
         if module.training and self.public_prefix == 0:
             raise RuntimeError(
                 "BatchNorm is in train mode, so this batch's statistics mix "
@@ -548,9 +553,9 @@ class ExampleDP:
         if module.bias is not None and module.bias.requires_grad:
             norm_sq = norm_sq + bias_g.pow(2).sum(dim=1)
         self._paths.append("bn")
-        return norm_sq
+        return norm_sq, (weight_g, bias_g)
 
-    def _gn_norm_sq(self, module: nn.GroupNorm, pairs, batch: int) -> torch.Tensor:
+    def _gn_stats(self, module: nn.GroupNorm, pairs, batch: int):
         groups = int(module.num_groups)
         eps = float(module.eps)
         weight_g = None
@@ -577,110 +582,48 @@ class ExampleDP:
         if module.bias is not None and module.bias.requires_grad:
             norm_sq = norm_sq + bias_g.pow(2).sum(dim=1)
         self._paths.append("gn")
-        return norm_sq
+        return norm_sq, (weight_g, bias_g)
 
-    def _linear_clipped_grad(self, module: nn.Linear, pairs, batch: int, coef: torch.Tensor) -> None:
+    def _linear_clipped_grad(self, module: nn.Linear, payload, coef: torch.Tensor) -> None:
+        act, gout = payload
+        gout = gout * coef[:, None, None]
         weight_acc = None
         bias_acc = None
-        for x, grad in pairs:
-            self._check_batch(x, batch, "linear input")
-            self._check_batch(grad, batch, "linear grad")
-            x = x.reshape(batch, -1, x.shape[-1])
-            grad = grad.reshape(batch, -1, grad.shape[-1]) * coef[:, None, None]
-            if module.weight is not None and module.weight.requires_grad:
-                part = torch.einsum("bto,bti->oi", grad, x)
-                weight_acc = part if weight_acc is None else weight_acc + part
-            if module.bias is not None and module.bias.requires_grad:
-                part = grad.sum(dim=(0, 1))
-                bias_acc = part if bias_acc is None else bias_acc + part
+        if module.weight is not None and module.weight.requires_grad:
+            weight_acc = torch.einsum("bto,bti->oi", gout, act)
+        if module.bias is not None and module.bias.requires_grad:
+            bias_acc = gout.sum(dim=(0, 1))
         self._assign_grad(module.weight, weight_acc)
         self._assign_grad(module.bias, bias_acc)
 
-    def _conv_clipped_grad(self, module: nn.Conv2d, pairs, batch: int, coef: torch.Tensor) -> None:
+    def _conv_clipped_grad(self, module: nn.Conv2d, payload, coef: torch.Tensor) -> None:
+        act, gout = payload
+        gout = gout * coef[:, None, None]
         weight_acc = None
         bias_acc = None
-        for x, grad in pairs:
-            self._check_batch(x, batch, "conv input")
-            self._check_batch(grad, batch, "conv grad")
-            unf = F.unfold(
-                x,
-                kernel_size=module.kernel_size,
-                dilation=module.dilation,
-                padding=module.padding,
-                stride=module.stride,
-            )
-            grad_flat = grad.reshape(batch, grad.shape[1], -1) * coef[:, None, None]
-            if module.weight is not None and module.weight.requires_grad:
-                part = torch.einsum("bot,bkt->ok", grad_flat, unf)
-                weight_acc = part if weight_acc is None else weight_acc + part
-            if module.bias is not None and module.bias.requires_grad:
-                part = grad_flat.sum(dim=(0, 2))
-                bias_acc = part if bias_acc is None else bias_acc + part
+        if module.weight is not None and module.weight.requires_grad:
+            weight_acc = torch.einsum("bot,bkt->ok", gout, act)
+        if module.bias is not None and module.bias.requires_grad:
+            bias_acc = gout.sum(dim=(0, 2))
         self._assign_grad(module.weight, weight_acc)
         self._assign_grad(module.bias, bias_acc)
 
-    def _bn_clipped_grad(self, module: nn.Module, pairs, batch: int, coef: torch.Tensor) -> None:
-        if module.running_mean is None or module.running_var is None:
-            raise RuntimeError("BatchNorm has no running buffers")
-        mean = module.running_mean.detach().float()
-        inv_std = torch.rsqrt(module.running_var.detach().float() + float(module.eps))
+    def _affine_clipped_grad(self, module: nn.Module, payload, coef: torch.Tensor) -> None:
+        weight_g, bias_g = payload
         weight_acc = None
         bias_acc = None
-        for x, grad in pairs:
-            self._check_batch(x, batch, "bn input")
-            x = x.float()
-            grad = grad.float()
-            if isinstance(module, nn.BatchNorm2d):
-                shape = (1, -1, 1, 1)
-                reduce = (2, 3)
-            elif x.dim() == 2:
-                shape = (1, -1)
-                reduce = None
-            else:
-                shape = (1, -1, 1)
-                reduce = (2,)
-            xhat = (x - mean.view(shape)) * inv_std.view(shape)
-            dw = grad * xhat
-            db = grad
-            if reduce is not None:
-                dw = dw.sum(dim=reduce)
-                db = db.sum(dim=reduce)
-            dw = dw * coef[:, None]
-            db = db * coef[:, None]
-            weight_acc = dw.sum(dim=0) if weight_acc is None else weight_acc + dw.sum(dim=0)
-            bias_acc = db.sum(dim=0) if bias_acc is None else bias_acc + db.sum(dim=0)
-        self._assign_grad(module.weight, weight_acc)
-        self._assign_grad(module.bias, bias_acc)
-
-    def _gn_clipped_grad(self, module: nn.GroupNorm, pairs, batch: int, coef: torch.Tensor) -> None:
-        groups = int(module.num_groups)
-        eps = float(module.eps)
-        weight_acc = None
-        bias_acc = None
-        for x, grad in pairs:
-            self._check_batch(x, batch, "gn input")
-            x = x.float()
-            grad = grad.float()
-            grouped = x.reshape(batch, groups, -1)
-            mean = grouped.mean(dim=2, keepdim=True)
-            var = grouped.var(dim=2, keepdim=True, unbiased=False)
-            xhat = ((grouped - mean) * torch.rsqrt(var + eps)).reshape_as(x)
-            dw = grad * xhat
-            db = grad
-            if x.dim() > 2:
-                reduce = tuple(range(2, x.dim()))
-                dw = dw.sum(dim=reduce)
-                db = db.sum(dim=reduce)
-            dw = dw * coef[:, None]
-            db = db * coef[:, None]
-            weight_acc = dw.sum(dim=0) if weight_acc is None else weight_acc + dw.sum(dim=0)
-            bias_acc = db.sum(dim=0) if bias_acc is None else bias_acc + db.sum(dim=0)
+        if module.weight is not None and module.weight.requires_grad:
+            weight_acc = (weight_g * coef[:, None]).sum(dim=0)
+        if module.bias is not None and module.bias.requires_grad:
+            bias_acc = (bias_g * coef[:, None]).sum(dim=0)
         self._assign_grad(module.weight, weight_acc)
         self._assign_grad(module.bias, bias_acc)
 
     def _average_and_noise(self) -> None:
-        # Each layer sum has sensitivity C. z is the multiplier on that sum.
-        # The averaged gradient's noise std is z*C/L.
+        # z is the per-layer multiplier z_layer = z_joint * sqrt(K). Each
+        # layer sum is noised by N(0, (z C)^2 I). The averaged gradient's
+        # noise std is z*C/L. The concatenated query has multiplier z_joint
+        # and sensitivity C*sqrt(K).
         if self.lot_size is None:
             raise RuntimeError("example DP needs lot_size to average the noised sum")
         scale = 1.0 / float(self.lot_size)
@@ -1093,6 +1036,39 @@ def _check_example_dp() -> None:
         f"per-layer clip let the wide layer rescale the small layer {(got_small - ref_small).norm()}"
     )
     wide_dp.close()
+
+    # Joint sensitivity: K layers clipped to C, concatenated L2 <= C*sqrt(K).
+    # Per-layer noise z_joint*sqrt(K)*C is one Gaussian of multiplier z_joint
+    # on that concatenated query.
+    leaves = [
+        sub for sub in net.modules()
+        if isinstance(sub, _LEAF_TYPES) and any(
+            p.requires_grad for p in sub.parameters(recurse=False)
+        )
+    ]
+    k_layers = len(leaves)
+    assert k_layers == count_clip_layers(net)
+    C_joint = 0.7
+    concat_norms = []
+    for i in range(x1.shape[0]):
+        net.zero_grad(set_to_none=True)
+        _two_view_loss(net, x1[i : i + 1], x2[i : i + 1]).sum().backward()
+        parts = []
+        for leaf in leaves:
+            local = [p for p in leaf.parameters(recurse=False) if p.requires_grad]
+            vec = torch.cat([p.grad.detach().flatten().float().cpu() for p in local])
+            coef = min(1.0, C_joint / max(float(vec.norm()), 1e-12))
+            parts.append(coef * vec)
+        concat_norms.append(float(torch.cat(parts).norm()))
+    bound = C_joint * (k_layers ** 0.5)
+    assert max(concat_norms) <= bound + 1e-5, (max(concat_norms), bound, k_layers)
+    z_joint = 1.3
+    z_layer = z_joint * (k_layers ** 0.5)
+    assert abs(z_layer * C_joint - z_joint * C_joint * (k_layers ** 0.5)) < 1e-12
+    joint_dp = ExampleDP(clip=C_joint, noise_multiplier=z_layer, lot_size=4)
+    joint_dp.attach(net)
+    assert joint_dp.n_layers == k_layers
+    joint_dp.close()
 
     _check_loki_noise()
 

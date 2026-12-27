@@ -19,6 +19,7 @@ from utils.architectures import (
 from BYOL import SimpleBYOL
 from orchestra import SimpleOrchestra, pack_centroids, unpack_centroids
 from utils.dp_accounting import (
+    layer_noise_multiplier,
     noise_multiplier_for_subsampled_gaussian,
     noise_std_for_eps,
     subsampled_gaussian_epsilon,
@@ -264,8 +265,11 @@ class FedClient(fl.client.NumPyClient):
         #     it is not an (eps, delta) guarantee.
         #   example — per-example DP-SGD on every local BYOL step. Each lot
         #     is a Poisson sample. GroupNorm keeps examples independent.
-        #     Every trainable leaf is clipped to the same radius C, then each
-        #     layer sum is noised. The upload is not noised again.
+        #     Every trainable leaf is clipped to the same radius C. The K
+        #     layer sums share that lot's Poisson draw, so they are one
+        #     joint subsampled-Gaussian release of sensitivity C*sqrt(K).
+        #     Each layer is noised with multiplier z_joint*sqrt(K). The
+        #     upload is not noised again.
         # Passing dp=True with dp_mode left unset keeps the client mechanism.
         if dp_mode is None:
             dp_mode = "client" if dp else "off"
@@ -500,12 +504,14 @@ class FedClient(fl.client.NumPyClient):
     def _setup_example_dp(self, batch_size: int, model, predictor) -> None:
         """Calibrate z from the full horizon and build the per-step mechanism.
 
-        q and the step count come from this client's loader. Non-IID shards
+        q and the lot count come from this client's loader. Non-IID shards
         are not all the same size, and drop_last makes the step count
         floor(N / B). The horizon is total_rounds, not a truncated SIM_ROUNDS:
-        fewer executed rounds spend strictly less than the budget z was built for.
-        Each local step releases one Gaussian per clipped layer, so the
-        accountant composes over layers as well as steps.
+        fewer executed rounds spend strictly less than the budget z was built
+        for. Each local step is one Poisson lot. The K clipped leaves share
+        that draw, so the accountant composes over T lots of one joint
+        Gaussian with sensitivity C*sqrt(K), not over T*K independent
+        subsampled Gaussians.
         """
         n = len(self.train_loader.dataset)
         steps_per_epoch = len(self.train_loader)
@@ -523,13 +529,14 @@ class FedClient(fl.client.NumPyClient):
         n_layers = count_clip_layers(model, predictor)
         if n_layers < 1:
             raise ValueError("DP_MODE=example found no trainable layers to clip")
-        steps = self.total_rounds * self.local_epochs * steps_per_epoch * n_layers
+        steps = self.total_rounds * self.local_epochs * steps_per_epoch
         self.example_n = n
         self.example_batch = lot
         self.example_q = q
         self.example_steps = steps
         self.example_layers = n_layers
         if self.dp_calibrate:
+            self.example_z_joint = 0.0
             self.example_z = 0.0
             self.example_eps = float("nan")
             self.example_alpha = float("nan")
@@ -545,15 +552,17 @@ class FedClient(fl.client.NumPyClient):
             )
             if announce:
                 print(
-                    f"[DP-EXAMPLE] accounting subsampled Gaussian over {steps} steps "
-                    f"q={q:.6g} eps={self.dp_eps:g} delta={self.dp_delta:g}",
+                    f"[DP-EXAMPLE] accounting joint subsampled Gaussian over {steps} lots "
+                    f"q={q:.6g} eps={self.dp_eps:g} delta={self.dp_delta:g} "
+                    f"layers={n_layers}",
                     flush=True,
                 )
-            self.example_z = noise_multiplier_for_subsampled_gaussian(
+            self.example_z_joint = noise_multiplier_for_subsampled_gaussian(
                 self.dp_eps, self.dp_delta, steps, q,
             )
+            self.example_z = layer_noise_multiplier(self.example_z_joint, n_layers)
             proved, alpha = subsampled_gaussian_epsilon(
-                q, self.example_z, steps, self.dp_delta,
+                q, self.example_z_joint, steps, self.dp_delta,
             )
             self.example_eps = float(proved)
             self.example_alpha = float(alpha)
@@ -563,10 +572,10 @@ class FedClient(fl.client.NumPyClient):
                 print(
                     f"[DP-EXAMPLE] q={q:.6g} N={n} batch={lot} steps={steps} "
                     f"layers={n_layers} C={self.dp_clip:g} "
-                    f"z={self.example_z:.6g} "
+                    f"z_joint={self.example_z_joint:.6g} z_layer={self.example_z:.6g} "
                     f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
                     f"grad_noise_std={noise:.6g} "
-                    f"norm={self.norm} poisson=1",
+                    f"norm={self.norm} poisson=1 sensitivity=C*sqrt(K)",
                     flush=True,
                 )
         self.example_dp = ExampleDP(
@@ -597,6 +606,7 @@ class FedClient(fl.client.NumPyClient):
                 "layer_max": float("nan"),
             }
         z = self.example_z
+        z_joint = self.example_z_joint
         clip = self.dp_clip
         lot = self.example_batch
         noise = z * clip / lot
@@ -618,14 +628,14 @@ class FedClient(fl.client.NumPyClient):
         print(
             f"[DP-EXAMPLE] r{rnd} q={self.example_q:.6g} N={self.example_n} "
             f"batch={lot} steps={self.example_steps} layers={self.example_layers} "
-            f"C={clip:g} z={z:.6g} "
+            f"C={clip:g} z_joint={z_joint:.6g} z_layer={z:.6g} "
             f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
             f"grad_noise_std={noise:.6g} "
             f"median={stats['median']:.4g} p90={stats['p90']:.4g} "
             f"max={stats['max']:.4g} clip_frac={stats['clip_frac']:.3f} "
             f"layer_median={stats['layer_median']:.4g} "
             f"layer_p90={stats['layer_p90']:.4g} "
-            f"n={stats['n']} norm={self.norm} poisson=1 sensitivity=C",
+            f"n={stats['n']} norm={self.norm} poisson=1 sensitivity=C*sqrt(K)",
             flush=True,
         )
 

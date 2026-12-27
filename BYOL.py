@@ -344,11 +344,11 @@ class SimpleBYOL:
         self.predictor.train()
         example_dp = self.example_dp
         public_source = self.public_source
-        uses_batchnorm = any(
-            isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))
-            for m in self.online_encoder.modules()
-        )
         if example_dp is not None:
+            uses_batchnorm = any(
+                isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))
+                for m in self.online_encoder.modules()
+            )
             if public_source is None and uses_batchnorm:
                 raise RuntimeError(
                     "example DP with BatchNorm requires a public reference block. "
