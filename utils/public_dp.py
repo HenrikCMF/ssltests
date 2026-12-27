@@ -38,12 +38,11 @@ import os
 import torch
 from torch.utils.data import DataLoader
 
-# CIFAR-10 statistics. The public batch is rescaled to the private dataset's
-# normalisation so the activations entering BN are on the same scale; using
-# TinyImageNet's own mean/std would shift the activation distribution and make the
-# measured statistics wrong for the private data's forward pass.
+# CIFAR-10 statistics used by the private training loader. The public batch
+# must use the same mean and std, otherwise BatchNorm sees two different
+# activation scales in one concatenated lot.
 CIFAR10_MEAN = (0.4914, 0.4822, 0.4465)
-CIFAR10_STD = (0.1904, 0.2018, 0.2035)
+CIFAR10_STD = (0.2470, 0.2435, 0.2616)
 
 
 def build_public_batch(dataset: str = "tiny_imagenet", size: int = 128,
@@ -113,6 +112,10 @@ class PublicBatchSource:
         self.tensor = tensor
         self.n = int(tensor.shape[0])
         self.generator = generator
+
+    def fixed_block(self) -> torch.Tensor:
+        """Return the fixed public block of shape [M, C, H, W]."""
+        return self.tensor
 
     def get(self, batch: int) -> torch.Tensor:
         """Return [batch, C, H, W]. Rows are re-drawn from the fixed block."""

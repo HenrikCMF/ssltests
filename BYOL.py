@@ -6,7 +6,11 @@ import torch
 import math
 import torch.nn as nn
 import torch.nn.functional as F
-from utils.example_dp import assert_batchnorm_buffers_fixed, lock_batchnorm
+from utils.example_dp import (
+    PoissonLotSampler,
+    assert_batchnorm_buffers_fixed,
+    lock_batchnorm,
+)
 
 # ---- Background model-save infrastructure (client-side I/O overlap) ---------- #
 # torch.save of a client's ~2.25 GB state (the LOKI trap fc1 dominates) blocks the
@@ -344,8 +348,12 @@ class SimpleBYOL:
         self.predictor.train()
         example_dp = self.example_dp
         public_source = self.public_source
+        uses_batchnorm = any(
+            isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))
+            for m in self.online_encoder.modules()
+        )
         if example_dp is not None:
-            if public_source is None:
+            if public_source is None and uses_batchnorm:
                 # Parent train() just put every BatchNorm back into train mode.
                 # Lock after that. The target is not switched to train() here, but
                 # a freshly built one starts in train mode, and no_grad does not
@@ -356,7 +364,10 @@ class SimpleBYOL:
             # With a public block BatchNorm deliberately STAYS in train mode: the
             # whole point is that batch statistics are computed over private+public
             # together, with the public part fixed. Locking them would defeat it.
-            example_dp.attach(self.online_encoder, self.predictor)
+            trap = getattr(self.online_encoder, "loki", None)
+            example_dp.attach(
+                self.online_encoder, self.predictor, trap_module=trap
+            )
         # Optimizer state was parked on CPU by load() (so it didn't occupy GPU during
         # the blend); bring it onto the training device now, before any step().
         try:
@@ -369,19 +380,29 @@ class SimpleBYOL:
             # after training, so the upload carries only the noised weight deltas.
             bn_snapshot = None
             if public_source is not None and example_dp is not None:
-                bn_snapshot = {
-                    name: (m.running_mean.detach().clone(),
-                           m.running_var.detach().clone())
-                    for name, m in self.online_encoder.named_modules()
-                    if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))
-                    and m.running_mean is not None
-                }
+                bn_snapshot = []
+                for root in (self.online_encoder, self.predictor):
+                    for m in root.modules():
+                        if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)) and m.running_mean is not None:
+                            bn_snapshot.append((
+                                m,
+                                m.running_mean.detach().clone(),
+                                m.running_var.detach().clone(),
+                            ))
             total_global_steps  = self.total_rounds * self.local_epochs * self.dataset_len
             current_global_step = (server_round - 1) * self.local_epochs * self.dataset_len
 
             for _ in range(epochs):
                 total_loss, num_batches = 0.0, 0
-                for batch in train_loader:
+                if example_dp is not None and example_dp.poisson:
+                    batches = PoissonLotSampler(
+                        train_loader.dataset,
+                        example_dp.sample_rate,
+                        len(train_loader),
+                    )
+                else:
+                    batches = train_loader
+                for batch in batches:
                     if isinstance(batch, (list, tuple)) and len(batch) == 2:
                         x1, x2 = batch
                     elif isinstance(batch, (list, tuple)) and len(batch) == 3:
@@ -393,19 +414,17 @@ class SimpleBYOL:
                     x2 = x2.to(self.online_device, non_blocking=True)
                     self.optimizer.zero_grad(set_to_none=True)
 
-                    # Davody et al. Algorithm 1: prefix the lot with M fixed public
-                    # images. They go through the SAME forward so they shape the
-                    # BatchNorm statistics, but n_private below cuts them out of the
-                    # loss, so they contribute nothing to any per-example gradient.
-                    # n_private is the batch size the DP accountant was built for;
-                    # ExampleDP.private_backward asserts the loss length equals it,
-                    # so a mismatch is a hard error rather than a silent rescaling.
+                    # Davody et al. Algorithm 1: prefix the lot with the fixed
+                    # public block of size M. Those rows shape BatchNorm and are
+                    # cut out of the loss, so they are not part of the private
+                    # per-example gradient. The prefix length is M, not the
+                    # private lot size.
                     n_private = int(x1.shape[0])
                     if public_source is not None:
-                        pub1 = public_source.get(n_private)
-                        pub2 = public_source.get(n_private)
-                        x1 = torch.cat([pub1, x1], dim=0)
-                        x2 = torch.cat([pub2, x2], dim=0)
+                        pub = public_source.fixed_block()
+                        example_dp.public_prefix = int(pub.shape[0])
+                        x1 = torch.cat([pub.to(x1.device), x1], dim=0)
+                        x2 = torch.cat([pub.to(x2.device), x2], dim=0)
 
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp):
                         z1_online = self.online_encoder(x1, normalize=False)
@@ -445,7 +464,7 @@ class SimpleBYOL:
                     total_loss  += loss.item()
                     num_batches += 1
 
-            if example_dp is not None and public_source is None:
+            if example_dp is not None and public_source is None and uses_batchnorm:
                 # Only the locked-BN path promises fixed buffers. With a public
                 # block, BN is in train mode on purpose and its running stats are a
                 # function of private+public data. They ARE in the uploaded state
@@ -460,11 +479,9 @@ class SimpleBYOL:
                 # Undo the train-mode BatchNorm drift before the round's parameters
                 # are read for upload. Done in `finally` so an exception mid-round
                 # cannot leave private-derived statistics in the state dict.
-                for name, m in self.online_encoder.named_modules():
-                    saved = bn_snapshot.get(name)
-                    if saved is not None and m.running_mean is not None:
-                        m.running_mean.copy_(saved[0])
-                        m.running_var.copy_(saved[1])
+                for module, mean, var in bn_snapshot:
+                    module.running_mean.copy_(mean)
+                    module.running_var.copy_(var)
             if example_dp is not None:
                 example_dp.close()
 

@@ -155,7 +155,8 @@ _MODEL_CACHE = {}
 def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
                          loki_fc_size: int, loki_num_kernels: int,
                          loki_image_shape, use_compile: bool,
-                         ssl_method: str = "byol", norm: str = "bn"):
+                         ssl_method: str = "byol", norm: str = "bn",
+                         weight_std: bool | None = None):
     """Return the (online, target, predictor-or-None) triple for this architecture.
 
     With use_compile the triple is built + compiled once per process and reused
@@ -165,11 +166,11 @@ def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
         return build_models(
             emb_dim=embedding_size, loki=loki, loki_image_shape=loki_image_shape,
             loki_fc_size=loki_fc_size, loki_num_kernels=loki_num_kernels,
-            ssl_method=ssl_method, norm=norm,
+            ssl_method=ssl_method, norm=norm, weight_std=weight_std,
         )
 
     key = (dataset, embedding_size, loki, loki_fc_size, loki_num_kernels,
-           ssl_method, norm)
+           ssl_method, norm, weight_std)
     triple = _MODEL_CACHE.get(key)
     if triple is None:
         # Drop any resident triple for a different arch first so we never hold two
@@ -178,7 +179,7 @@ def _build_or_get_models(dataset: str, embedding_size: int, loki: bool,
         model, ema, predictor = build_models(
             emb_dim=embedding_size, loki=loki, loki_image_shape=loki_image_shape,
             loki_fc_size=loki_fc_size, loki_num_kernels=loki_num_kernels,
-            ssl_method=ssl_method, norm=norm,
+            ssl_method=ssl_method, norm=norm, weight_std=weight_std,
         )
         # Compile IN PLACE (nn.Module.compile) rather than reassigning to a
         # torch.compile(...) wrapper: in place keeps the same object, class and
@@ -241,7 +242,8 @@ class FedClient(fl.client.NumPyClient):
                  norm: str = "bn",
                  norm_init: bool = False,
                  public_dataset: str = "none",
-                 public_batch: int = 128):
+                 public_batch: int = 128,
+                 dp_clip_trap: float | None = None):
         self.cid          = int(cid)
         self.local_epochs = local_epochs
         # Rounds this client will participate in. fraction_fit=1.0 means every
@@ -261,10 +263,10 @@ class FedClient(fl.client.NumPyClient):
         #     that layer's expected SNR_obs equals dp_snr (dB). See
         #     _apply_layer_noise. This scale follows the observed update, so
         #     it is not an (eps, delta) guarantee.
-        #   example — per-example DP-SGD on every local BYOL step. The
-        #     minibatch is the Poisson lot. BatchNorm stays on fixed buffers.
-        #     One L2 ball clips each example, then the subsampled Gaussian
-        #     mechanism noises the sum. The upload is not noised again.
+        #   example — per-example DP-SGD on every local BYOL step. Each lot
+        #     is a Poisson sample. GroupNorm keeps examples independent.
+        #     Backbone and LOKI-trap gradients are clipped on their own radii,
+        #     then each sum is noised. The upload is not noised again.
         # Passing dp=True with dp_mode left unset keeps the client mechanism.
         if dp_mode is None:
             dp_mode = "client" if dp else "off"
@@ -325,16 +327,19 @@ class FedClient(fl.client.NumPyClient):
                     "DP_MODE=example applies per-example DP-SGD to the BYOL loss only. "
                     f"SSL_METHOD={ssl_method!r} is not supported."
                 )
-            if self.norm == "gn":
+            if norm_init:
                 raise ValueError(
-                    "NORM=gn is not covered by the per-example clip. GroupNorm's "
-                    "affine scale and shift would be left out of the sensitivity "
-                    "bound, so the epsilon would not hold. The fit test is "
-                    "NORM=gn with DP_MODE=0."
+                    "NORM_INIT reads the private batch and is not part of the "
+                    "per-example DP release. Leave NORM_INIT=0 for DP_MODE=example."
                 )
             # Per-example clipping registers autograd hooks. torch.compile
             # (dynamic=False, fixed batch) does not keep those hooks.
             self.use_compile = False
+        self.dp_clip_trap = None if dp_clip_trap is None else float(dp_clip_trap)
+        # Weight standardization stores a raw weight and convolves with a
+        # standardized copy. Ghost clipping sees the raw parameter, so DP uses
+        # GroupNorm without that rewrite.
+        self.weight_std = self.norm == "gn" and self.dp_mode != "example"
         # Overlap the ~2.25 GB per-client model save with the next client's
         # load+train by writing it on a background thread (trainer.save).
         self.use_async_save = bool(use_async_save)
@@ -426,6 +431,7 @@ class FedClient(fl.client.NumPyClient):
             use_compile=self.use_compile,
             ssl_method=ssl_method,
             norm=self.norm,
+            weight_std=self.weight_std,
         )
         # Richemond et al. Sec. 3.2 BN-statistics initialisation. NOT private on
         # its own: it reads this client's private batch. Only meaningful for
@@ -510,11 +516,16 @@ class FedClient(fl.client.NumPyClient):
                 f"DP_MODE=example lot size {lot} does not fit a dataset of {n}"
             )
         q = float(lot) / float(n)
-        steps = self.total_rounds * self.local_epochs * steps_per_epoch
+        # One Poisson step releases the backbone sum. A LOKI trap is a second
+        # Gaussian release with its own clip, so the accountant sees two
+        # compositions per local step.
+        releases = 2 if self.loki else 1
+        steps = self.total_rounds * self.local_epochs * steps_per_epoch * releases
         self.example_n = n
         self.example_batch = lot
         self.example_q = q
         self.example_steps = steps
+        self.example_releases = releases
         if self.dp_calibrate:
             self.example_z = 0.0
             self.example_eps = float("nan")
@@ -524,6 +535,11 @@ class FedClient(fl.client.NumPyClient):
                 raise ValueError(
                     "DP_MODE=example requires DP_CLIP > 0: with no clip the "
                     "per-example gradient has unbounded L2 sensitivity."
+                )
+            if self.loki and (self.dp_clip_trap is None or self.dp_clip_trap <= 0.0):
+                raise ValueError(
+                    "DP_MODE=example with LOKI requires DP_CLIP_TRAP > 0 so the "
+                    "trap gradient has its own bounded sensitivity."
                 )
             announce = (
                 self.cid == 0
@@ -548,10 +564,11 @@ class FedClient(fl.client.NumPyClient):
                 noise = self.example_z * self.dp_clip / lot
                 print(
                     f"[DP-EXAMPLE] q={q:.6g} N={n} batch={lot} steps={steps} "
-                    f"C={self.dp_clip:g} z={self.example_z:.6g} "
+                    f"C={self.dp_clip:g} C_trap={self.dp_clip_trap} "
+                    f"z={self.example_z:.6g} "
                     f"eps={self.example_eps:.6g} alpha={self.example_alpha:g} "
                     f"grad_noise_std={noise:.6g} "
-                    "bn=fixed_0_1 one_clip sensitivity=C",
+                    f"norm={self.norm} poisson=1 releases={self.example_releases}",
                     flush=True,
                 )
         self.example_dp = ExampleDP(
@@ -561,9 +578,12 @@ class FedClient(fl.client.NumPyClient):
             lot_size=lot,
             # Public reference block (Davody et al.): these rows ride along in the
             # forward for BatchNorm but are outside the private release, so the norm
-            # machinery must not include them.
+            # machinery must not include them. The prefix is the public block size M.
             public_prefix=(0 if self.public_source is None
                            else len(self.public_source)),
+            clip_trap=(self.dp_clip_trap if self.loki else None),
+            poisson=True,
+            sample_rate=q,
         )
 
     def _log_example_dp(self, stats=None) -> None:
@@ -598,7 +618,8 @@ class FedClient(fl.client.NumPyClient):
             f"grad_noise_std={noise:.6g} "
             f"median={stats['median']:.4g} p90={stats['p90']:.4g} "
             f"max={stats['max']:.4g} clip_frac={stats['clip_frac']:.3f} "
-            f"n={stats['n']} bn=fixed_0_1 one_clip sensitivity=C",
+            f"trap_median={stats['trap_median']:.4g} trap_p90={stats['trap_p90']:.4g} "
+            f"n={stats['n']} norm={self.norm} poisson=1 sensitivity=C",
             flush=True,
         )
 

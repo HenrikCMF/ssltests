@@ -34,9 +34,19 @@ DP_EPS             = float(os.getenv("DP_EPS", "10.0"))
 DP_DELTA           = float(os.getenv("DP_DELTA", "1e-5"))
 _dp_clip_env = os.getenv("DP_CLIP")
 if DP_MODE == "example" and (_dp_clip_env is None or _dp_clip_env.strip() == ""):
-    DP_CLIP = 0.04
+    # Init BYOL per-example norms on this ResNet-18 sit near 16. C=8 keeps
+    # the clip near that scale. The old default 0.04 clipped every example
+    # by two orders of magnitude and collapsed training.
+    DP_CLIP = 8.0
 else:
     DP_CLIP = float("1e6" if _dp_clip_env is None or _dp_clip_env.strip() == "" else _dp_clip_env)
+_dp_clip_trap_env = os.getenv("DP_CLIP_TRAP")
+if _dp_clip_trap_env is None or _dp_clip_trap_env.strip() == "":
+    # Trap gradients are dominated by the CSF-scaled FC1 map. This radius is
+    # a public starting point; DP_CALIBRATE=1 logs the realised trap norms.
+    DP_CLIP_TRAP = 1.0e4
+else:
+    DP_CLIP_TRAP = float(_dp_clip_trap_env)
 DP_CALIBRATE       = os.getenv("DP_CALIBRATE", "0") == "1"  # unperturbed norm logging, NOT private
 def _read_dp_snr():
     raw = os.getenv("DP_SNR", "").strip()
@@ -64,7 +74,12 @@ if BYOL_WD < 0.0:
     raise ValueError(f"BYOL_WD must be >= 0, got {BYOL_WD}")
 
 SSL_METHOD         = os.getenv("SSL_METHOD", "byol")  # "byol" | "orchestra"
-NORM               = norm_from_env()  # "bn" (default) | "gn"
+# Example-level DP needs batch-independent normalisation. Unset NORM therefore
+# selects GroupNorm for DP_MODE=example and BatchNorm otherwise.
+if DP_MODE == "example" and os.getenv("NORM", "").strip() == "":
+    NORM = "gn"
+else:
+    NORM = norm_from_env()  # "bn" (default) | "gn"
 # Richemond et al. Sec. 3.2 BN-statistics init for the GN+WS model. Reads the
 # private batch, so a run using it is NOT private unless the init is accounted
 # for. Off by default; only applies when NORM=gn.
@@ -184,6 +199,7 @@ def client_fn(context: Context) -> fl.client.Client:
         norm_init=NORM_INIT,
         public_dataset=PUBLIC_DATASET,
         public_batch=PUBLIC_BATCH,
+        dp_clip_trap=DP_CLIP_TRAP,
     ).to_client()
 def sd_float_arrays(module: torch.nn.Module):
     sd = module.state_dict()
