@@ -1271,6 +1271,82 @@ def _check_byol_wiring() -> None:
     print("example_dp: BYOL wiring passed")
 
 
+def _check_byol_public_bn() -> None:
+    """Public-prefix loss slice must keep B private rows when B != M."""
+    from BYOL import SimpleBYOL
+
+    torch.manual_seed(2)
+
+    class _Enc(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 2, 3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(2)
+            self.relu = nn.ReLU(inplace=True)
+            self.fc = nn.Linear(2 * 4 * 4, 3)
+
+        def forward(self, x, normalize=False):
+            h = self.relu(self.bn(self.conv(x)))
+            return self.fc(h.flatten(1))
+
+    class _PublicStub:
+        def __init__(self, block):
+            self.block = block
+
+        def fixed_block(self):
+            return self.block
+
+    online = _Enc()
+    target = _Enc()
+    target.load_state_dict(online.state_dict())
+    predictor = nn.Sequential(
+        nn.Linear(3, 4),
+        nn.BatchNorm1d(4),
+        nn.ReLU(inplace=True),
+        nn.Linear(4, 3),
+    )
+    public = _PublicStub(torch.randn(3, 1, 4, 4))
+    dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4)
+    trainer = SimpleBYOL(
+        online_encoder=online,
+        target_encoder=target,
+        predictor=predictor,
+        lr=0.05,
+        local_epochs=1,
+        dataset_len=2,
+        total_rounds=1,
+        example_dp=dp,
+        public_source=public,
+    )
+    bn_before = []
+    for root in (online, predictor):
+        for module in root.modules():
+            if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                bn_before.append((
+                    module,
+                    module.running_mean.detach().clone(),
+                    module.running_var.detach().clone(),
+                ))
+    before = [p.detach().clone() for p in list(online.parameters()) + list(predictor.parameters())]
+    lots = [
+        (torch.randn(5, 1, 4, 4), torch.randn(5, 1, 4, 4)),
+        (torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4)),
+    ]
+    loss = trainer.train(lots, epochs=1, server_round=1.0)
+    assert loss == loss and loss > 0.0
+    stats = dp.consume_stats()
+    assert stats["n"] == 7, stats
+    after = list(online.parameters()) + list(predictor.parameters())
+    assert any(not torch.equal(a, b) for a, b in zip(before, after)), (
+        "trainable weights did not update"
+    )
+    for module, mean, var in bn_before:
+        assert torch.equal(module.running_mean, mean), "BatchNorm running_mean was not restored"
+        assert torch.equal(module.running_var, var), "BatchNorm running_var was not restored"
+    print("example_dp: public BatchNorm slice passed")
+
+
 if __name__ == "__main__":
     _check_example_dp()
     _check_byol_wiring()
+    _check_byol_public_bn()
