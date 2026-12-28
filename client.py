@@ -243,7 +243,8 @@ class FedClient(fl.client.NumPyClient):
                  norm: str = "bn",
                  norm_init: bool = False,
                  public_dataset: str = "none",
-                 public_batch: int = 128):
+                 public_batch: int = 128,
+                 public_aug: bool = False):
         self.cid          = int(cid)
         self.local_epochs = local_epochs
         # Rounds this client will participate in. fraction_fit=1.0 means every
@@ -361,16 +362,16 @@ class FedClient(fl.client.NumPyClient):
         # Reuse the per-process data object across rounds (see _DATA_CACHE).
         cache_key = (self.cid, num_partitions, batch_size, dataset, data_fraction,
                      strong_aug, ssl_method)
+        _dataset_cls = {
+            "tiny_imagenet": TinyImageNetBYOLClientData,
+            "cifar100": CIFAR100BYOLClientData,
+        }.get(dataset, CIFAR10BYOLClientData)
         data_obj = _DATA_CACHE.get(cache_key)
         if data_obj is None:
             global _DATASET_VERIFIED
             download = not _DATASET_VERIFIED
             _DATASET_VERIFIED = True
 
-            _dataset_cls = {
-                "tiny_imagenet": TinyImageNetBYOLClientData,
-                "cifar100": CIFAR100BYOLClientData,
-            }.get(dataset, CIFAR10BYOLClientData)
             data_obj = _dataset_cls(
                 num_clients=num_partitions,
                 cid=self.cid,
@@ -409,16 +410,24 @@ class FedClient(fl.client.NumPyClient):
             # BatchNorm statistics measured on it later normalize private
             # images of that size. Derived from the private dataset.
             _private_img = 64 if dataset == "tiny_imagenet" else 32
+            # PUBLIC_AUG=1 reuses the private BYOL training transform so the
+            # public block sees the same view distribution as the private lots.
+            _pub_tfm = None
+            if public_aug:
+                _pub_tfm = _dataset_cls._build_byol_transform(
+                    train=True, strong_aug=strong_aug
+                )
             _pub = build_public_batch(
                 dataset=key, size=public_batch, img_size=_private_img,
-                data_dir="./data", device=DEVICE,
+                data_dir="./data", device=DEVICE, transform=_pub_tfm,
             )
             if _pub is not None:
                 self.public_source = PublicBatchSource(_pub)
                 if self.cid == 0:
+                    aug = "byol" if public_aug else "none"
                     print(f"[DP-PUBLIC] M={_pub.shape[0]} public images from "
-                          f"{key} at {_pub.shape[-1]}px (BatchNorm statistics "
-                          f"only)", flush=True)
+                          f"{key} at {_pub.shape[-1]}px aug={aug} (BatchNorm "
+                          f"statistics only)", flush=True)
         if self.dp_mode == "example" and self.norm == "bn" and self.public_source is None:
             raise ValueError(
                 "DP_MODE=example with NORM=bn requires PUBLIC_DATASET. "
@@ -498,7 +507,7 @@ class FedClient(fl.client.NumPyClient):
                 persist_models=self.use_compile,
                 use_async_save=self.use_async_save,
                 example_dp=self.example_dp,
-                public_source=getattr(self, "public_source", None),
+                public_source=self.public_source,
             )
 
     def _setup_example_dp(self, batch_size: int, model, predictor) -> None:
@@ -583,7 +592,6 @@ class FedClient(fl.client.NumPyClient):
             noise_multiplier=self.example_z,
             calibrate=self.dp_calibrate,
             lot_size=lot,
-            public_prefix=0,
             poisson=True,
             sample_rate=q,
         )

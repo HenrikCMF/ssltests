@@ -7,6 +7,7 @@ import flwr as fl
 from flwr.common import ndarrays_to_parameters
 from client import FedClient, _state_dict_keys_float, LOCAL_WEIGHTS, parse_dp_mode
 from utils.architectures import ORCHESTRA_PROJ_DIM, norm_from_env
+from utils.public_dp import parse_public_aug
 import shutil
 from pathlib import Path
 import torch
@@ -71,6 +72,7 @@ SSL_METHOD         = os.getenv("SSL_METHOD", "byol")  # "byol" | "orchestra"
 # the private partitions. M=128 is the CIFAR-10 default.
 PUBLIC_DATASET     = os.getenv("PUBLIC_DATASET", "none")
 PUBLIC_BATCH       = int(os.getenv("PUBLIC_BATCH", "128"))
+PUBLIC_AUG         = parse_public_aug()  # 0: Resize+CenterCrop; 1: BYOL train augs
 _public_on = str(PUBLIC_DATASET).strip().lower() not in ("", "none", "off", "0")
 # Example-level DP needs batch-independent normalisation. Unset NORM therefore
 # selects BatchNorm when a public set is provided, GroupNorm otherwise.
@@ -191,6 +193,7 @@ def client_fn(context: Context) -> fl.client.Client:
         norm_init=NORM_INIT,
         public_dataset=PUBLIC_DATASET,
         public_batch=PUBLIC_BATCH,
+        public_aug=PUBLIC_AUG,
     ).to_client()
 def sd_float_arrays(module: torch.nn.Module):
     sd = module.state_dict()

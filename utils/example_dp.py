@@ -83,7 +83,6 @@ class ExampleDP:
         calibrate: bool = False,
         generator: torch.Generator | None = None,
         lot_size: int | None = None,
-        public_prefix: int = 0,
         poisson: bool = False,
         sample_rate: float | None = None,
     ):
@@ -94,12 +93,6 @@ class ExampleDP:
         self.lot_size = None if lot_size is None else int(lot_size)
         self.poisson = bool(poisson)
         self.sample_rate = None if sample_rate is None else float(sample_rate)
-        # Kept at 0 on the public-only BatchNorm path: the private forward
-        # sees only the private lot. A non-zero prefix still slices leading
-        # rows out of captured activations if a caller concatenates a block.
-        self.public_prefix = int(public_prefix)
-        if self.public_prefix < 0:
-            raise ValueError(f"public_prefix must be >= 0, got {self.public_prefix}")
         if not self.calibrate and self.clip <= 0.0:
             raise ValueError(f"clip C must be > 0, got {self.clip}")
         if self.z < 0.0:
@@ -321,27 +314,6 @@ class ExampleDP:
         for p in self._params:
             p.grad = None
 
-    def _strip_public(self, pairs, batch: int):
-        """Drop the public prefix rows from captured (activation, grad) pairs.
-
-        With a public block the forward batch is public_prefix + batch, but only the
-        private rows contribute to the loss. Their activation/grad still reaches here
-        (BN statistics carry it), so slicing keeps every norm below shape-compatible
-        with the loss and out of the private release. No-op when prefix is 0.
-        """
-        if self.public_prefix == 0:
-            return pairs
-        p = self.public_prefix
-        out = []
-        for act, grad in pairs:
-            if act.shape[0] < p + batch or grad.shape[0] < p + batch:
-                raise RuntimeError(
-                    f"public prefix {p} + lot {batch} exceeds captured batch "
-                    f"{act.shape[0]}/{grad.shape[0]}"
-                )
-            out.append((act[p:p + batch], grad[p:p + batch]))
-        return out
-
     def _layer_stats(self, module: nn.Module, pairs, batch: int):
         if isinstance(module, nn.Linear):
             return self._linear_stats(module, pairs, batch)
@@ -370,8 +342,7 @@ class ExampleDP:
                 part = self._conv_clip(module, raw, batch)
                 payload = None
             else:
-                pairs = self._strip_public(raw, batch)
-                part, payload = self._layer_stats(module, pairs, batch)
+                part, payload = self._layer_stats(module, raw, batch)
             full_sq = full_sq + part
             layer_norm = torch.sqrt(part.clamp_min(0))
             layer_norms.append(layer_norm)
@@ -425,17 +396,8 @@ class ExampleDP:
         self._paths.append("linear")
         return norm_sq, (act, gout)
 
-    def _require_rows(self, tensor: torch.Tensor, batch: int, what: str) -> None:
-        need = self.public_prefix + batch
-        if tensor.shape[0] < need:
-            raise RuntimeError(
-                f"{what} has batch {tensor.shape[0]}, need public prefix "
-                f"{self.public_prefix} + lot {batch}"
-            )
-
     def _conv_chunk(self, module: nn.Conv2d, pairs, start: int, end: int):
-        """Unfold one private batch chunk from raw captured (act, grad) pairs."""
-        p = self.public_prefix
+        """Unfold one batch chunk from raw captured (act, grad) pairs."""
         chunk = end - start
         xs = []
         gs = []
@@ -445,8 +407,8 @@ class ExampleDP:
                     "Conv2d expected NCHW activations, "
                     f"got {tuple(x.shape)} and {tuple(grad.shape)}"
                 )
-            x = x[p + start:p + end].float()
-            grad = grad[p + start:p + end].float()
+            x = x[start:end].float()
+            grad = grad[start:end].float()
             if x.shape[0] != chunk or grad.shape[0] != chunk:
                 raise RuntimeError(
                     f"conv chunk [{start}:{end}] got {x.shape[0]}/{grad.shape[0]} rows"
@@ -477,8 +439,8 @@ class ExampleDP:
                 f"got groups={module.groups}"
             )
         for x, grad in pairs:
-            self._require_rows(x, batch, "conv input")
-            self._require_rows(grad, batch, "conv grad")
+            self._check_batch(x, batch, "conv input")
+            self._check_batch(grad, batch, "conv grad")
         device = pairs[0][0].device
         norm_sq = torch.zeros(batch, device=device, dtype=torch.float32)
         has_weight = module.weight is not None and module.weight.requires_grad
@@ -1379,7 +1341,7 @@ def _check_byol_public_bn() -> None:
         if not torch.equal(mean, torch.zeros_like(mean)) or not torch.equal(var, torch.ones_like(var)):
             moved = True
     assert moved, "public-only BatchNorm left running stats at the init values"
-    print("example_dp: public BatchNorm slice passed")
+    print("example_dp: public-only BatchNorm step passed")
 
     # Same init, lr=0, two private datasets: uploaded BN buffers match.
     torch.manual_seed(2)
@@ -1542,6 +1504,174 @@ def _check_calibrate_public_bn() -> None:
     print("example_dp: public-only BN calibrate passed")
 
 
+def _synthetic_public_block(augment: bool, n: int = 6, seed: int = 11) -> torch.Tensor:
+    """Build a public block with the same transforms PUBLIC_AUG selects."""
+    import random
+
+    import numpy as np
+    from PIL import Image
+    from dataloader import CIFAR10BYOLClientData
+
+    tfm = CIFAR10BYOLClientData._build_byol_transform(train=augment, strong_aug=False)
+    rng = np.random.default_rng(seed)
+    py_state = random.getstate()
+    torch_state = torch.random.get_rng_state()
+    random.seed(seed)
+    torch.manual_seed(seed)
+    try:
+        imgs = []
+        for _ in range(n):
+            arr = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+            imgs.append(tfm(Image.fromarray(arr)))
+        return torch.stack(imgs)
+    finally:
+        random.setstate(py_state)
+        torch.random.set_rng_state(torch_state)
+
+
+def _check_public_aug_modes() -> None:
+    """PUBLIC_AUG=0/1: public-only BN stays neighbor-independent and exact."""
+    from BYOL import SimpleBYOL
+    from utils.public_dp import PublicOnlyBN, parse_public_aug
+
+    assert parse_public_aug("0") is False
+    assert parse_public_aug("1") is True
+
+    unaug = _synthetic_public_block(augment=False)
+    aug = _synthetic_public_block(augment=True)
+    assert unaug.shape == aug.shape == (6, 3, 32, 32)
+    assert not torch.equal(unaug, aug), "PUBLIC_AUG=1 block matched the unaugmented block"
+
+    class _Enc(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(3, 4, 3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(4)
+            self.relu = nn.ReLU(inplace=True)
+            self.pool = nn.AdaptiveAvgPool2d(4)
+            self.fc = nn.Linear(4 * 4 * 4, 3)
+
+        def forward(self, x, normalize=False):
+            h = self.pool(self.relu(self.bn(self.conv(x))))
+            return self.fc(h.flatten(1))
+
+    class _PublicStub:
+        def __init__(self, block):
+            self.block = block
+
+        def fixed_block(self):
+            return self.block
+
+    def build(block):
+        online = _Enc()
+        target = _Enc()
+        target.load_state_dict(online.state_dict())
+        predictor = nn.Sequential(
+            nn.Linear(3, 4),
+            nn.BatchNorm1d(4),
+            nn.ReLU(inplace=True),
+            nn.Linear(4, 3),
+        )
+        public = _PublicStub(block)
+        dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4)
+        trainer = SimpleBYOL(
+            online_encoder=online,
+            target_encoder=target,
+            predictor=predictor,
+            lr=0.0,
+            weight_decay=0.0,
+            local_epochs=1,
+            dataset_len=2,
+            total_rounds=1,
+            example_dp=dp,
+            public_source=public,
+        )
+        trainer.lr = 0.0
+        for g in trainer.optimizer.param_groups:
+            g["lr"] = 0.0
+        return trainer, dp, online, target, predictor
+
+    for name, block in (("PUBLIC_AUG=0", unaug), ("PUBLIC_AUG=1", aug)):
+        torch.manual_seed(6)
+        trainer_a, dp_a, online_a, target_a, pred_a = build(block)
+        torch.manual_seed(6)
+        trainer_b, dp_b, online_b, target_b, pred_b = build(block)
+        lots_a = [
+            (torch.randn(5, 3, 32, 32), torch.randn(5, 3, 32, 32)),
+            (torch.randn(2, 3, 32, 32), torch.randn(2, 3, 32, 32)),
+        ]
+        lots_b = [
+            (torch.randn(5, 3, 32, 32) * 3.0, torch.randn(5, 3, 32, 32) * -2.0),
+            (torch.randn(4, 3, 32, 32), torch.randn(4, 3, 32, 32)),
+        ]
+        trainer_a.train(lots_a, epochs=1, server_round=1.0)
+        trainer_b.train(lots_b, epochs=1, server_round=1.0)
+        buf_a = _bn_buffers((online_a, pred_a, target_a))
+        buf_b = _bn_buffers((online_b, pred_b, target_b))
+        for (ma, va, ta), (mb, vb, tb) in zip(buf_a, buf_b):
+            assert torch.equal(ma, mb) and torch.equal(va, vb), (
+                f"{name}: uploaded BatchNorm stats changed with the private dataset"
+            )
+            if ta is not None:
+                assert torch.equal(ta, tb)
+        dp_a.close()
+        dp_b.close()
+
+        class _BNNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv2d(3, 4, 3, padding=1, bias=False)
+                self.bn = nn.BatchNorm2d(4)
+                self.pool = nn.AdaptiveAvgPool2d(4)
+                self.fc = nn.Linear(4 * 4 * 4, 3)
+
+            def forward(self, x):
+                h = self.pool(self.bn(self.conv(x)).relu())
+                return self.fc(h.flatten(1))
+
+        torch.manual_seed(7)
+        net = _BNNet()
+        helper = PublicOnlyBN(net)
+        helper.refresh(lambda: net(block))
+        x1 = torch.randn(4, 3, 32, 32)
+        x2 = torch.randn(4, 3, 32, 32)
+        x1[0].fill_(0.2)
+        x2[0].fill_(-0.1)
+
+        def index0(a, b):
+            net.zero_grad(set_to_none=True)
+            _two_view_loss(net, a, b)[0].backward()
+            return _flat(net)
+
+        alt1 = x1.clone()
+        alt2 = x2.clone()
+        alt1[1:].mul_(-0.4)
+        alt2[1:].mul_(0.7)
+        g0 = index0(x1, x2)
+        g0_alt = index0(alt1, alt2)
+        cosine = float(torch.dot(g0, g0_alt) / (g0.norm() * g0_alt.norm() + 1e-12))
+        max_abs = float((g0 - g0_alt).abs().max())
+        assert cosine == 1.0 or abs(cosine - 1.0) < 1e-6, (name, cosine)
+        assert max_abs < 1e-6, (name, max_abs)
+
+        micro = _micro_grads(net, x1, x2)
+        clip = float(micro.norm(dim=1).median())
+        manual = _per_layer_clipped_mean(net, x1, x2, clip)
+        bn_dp = ExampleDP(clip=clip, noise_multiplier=0.0, lot_size=4)
+        bn_dp.attach(net)
+        norms = bn_dp.private_backward(_two_view_loss(net, x1, x2))
+        assert torch.allclose(norms.cpu(), micro.norm(dim=1), rtol=1e-5, atol=1e-6), (
+            f"{name}: ghost norms {norms.cpu()} vs microbatch {micro.norm(dim=1)}"
+        )
+        assert torch.allclose(_flat(net), manual, rtol=1e-5, atol=1e-5), (
+            f"{name}: clipped grads diverged from the microbatch clip"
+        )
+        bn_dp.close()
+        print(
+            f"example_dp: {name} neighbor cosine={cosine:.6f} max_abs={max_abs:.3g}"
+        )
+
+
 def _captured_tensors(dp: ExampleDP) -> list:
     held = []
     for pairs in dp._captured.values():
@@ -1612,3 +1742,4 @@ if __name__ == "__main__":
     _check_byol_wiring()
     _check_byol_public_bn()
     _check_calibrate_public_bn()
+    _check_public_aug_modes()
