@@ -129,24 +129,60 @@ def noise_std_for_eps(eps: float, delta: float, rounds: int, clip: float) -> flo
     return noise_multiplier_for_eps(eps, delta, rounds) * sensitivity
 
 
-def client_sigma_eff(z: float, clip: float, n_clients: int) -> float:
-    """Averaged client-level noise scale sigma_eff = z C / K.
+def client_noise_std(z: float, clip: float) -> float:
+    """Per-client Gaussian std of the implemented local mechanism.
 
-    Each of K clients releases a z-multiplier Gaussian of clip C. After the
-    server averages those K updates the per-coordinate scale used by the
-    TMLR client-count check is z C / K.
+    `_apply_client_noise` draws N(0, sigma^2) with
+    sigma = noise_std_for_eps(...) = SENSITIVITY_MULTIPLIER * z * C.
     """
-    if n_clients < 1:
-        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
     if clip <= 0.0:
         raise ValueError(f"clip must be > 0, got {clip}")
     if z < 0.0:
         raise ValueError(f"noise multiplier must be >= 0, got {z}")
-    return float(z) * float(clip) / float(n_clients)
+    return SENSITIVITY_MULTIPLIER * float(z) * float(clip)
 
 
-def clients_for_sigma_eff(z_target: float, z_ref: float, n_ref: int) -> float:
-    """K such that z_target C / K equals z_ref C / n_ref."""
+def local_avg_noise_std(z: float, clip: float, n_clients: int) -> float:
+    """Std of the mean of K independent local Gaussians: sigma / sqrt(K).
+
+    Each client adds its own independent N(0, sigma^2 I) with
+    sigma = SENSITIVITY_MULTIPLIER * z * C. FedAvg averages those K
+    releases, so the aggregate noise std falls as 1/sqrt(K). Matching a
+    reference noise scale therefore needs K to grow with the square of
+    the z ratio.
+    """
+    if n_clients < 1:
+        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
+    return client_noise_std(z, clip) / math.sqrt(n_clients)
+
+
+def clients_for_local_avg_noise(z_target: float, z_ref: float, n_ref: int) -> float:
+    """K such that sigma(z_target)/sqrt(K) equals sigma(z_ref)/sqrt(n_ref)."""
+    if n_ref < 1:
+        raise ValueError(f"n_ref must be >= 1, got {n_ref}")
+    if z_ref <= 0.0:
+        raise ValueError(f"z_ref must be > 0, got {z_ref}")
+    if z_target < 0.0:
+        raise ValueError(f"z_target must be >= 0, got {z_target}")
+    ratio = float(z_target) / float(z_ref)
+    return float(n_ref) * ratio * ratio
+
+
+def central_avg_noise_std(z: float, clip: float, n_clients: int) -> float:
+    """Central-DP convention: noise added once to the aggregate mean.
+
+    Replacing one client's clipped update changes the mean by at most
+    SENSITIVITY_MULTIPLIER * C / K, so the Gaussian std is
+    z * SENSITIVITY_MULTIPLIER * C / K. This is not the implemented
+    mechanism; it is reported so the two conventions can be compared.
+    """
+    if n_clients < 1:
+        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
+    return client_noise_std(z, clip) / float(n_clients)
+
+
+def clients_for_central_avg_noise(z_target: float, z_ref: float, n_ref: int) -> float:
+    """K such that z_target / K equals z_ref / n_ref (central-DP convention)."""
     if n_ref < 1:
         raise ValueError(f"n_ref must be >= 1, got {n_ref}")
     if z_ref <= 0.0:
@@ -560,17 +596,25 @@ if __name__ == "__main__":
         f"z_layer={z_layer30:.4f} z_joint(eps=8)={z_joint8:.4f}"
     )
 
-    # 8. Client-count scaling used by the TMLR negative-result check:
-    #    sigma_eff = z C / K. Match the 5-client vacuous eps=1e18 scale at
-    #    a non-vacuous eps and report the required K.
+    # 8. Client-count scaling for the implemented local mechanism.
+    #    Each client adds N(0, sigma^2) with sigma = 2 z C. Averaging K
+    #    independent copies leaves std sigma/sqrt(K), so K grows with
+    #    (z_tight / z_vac)^2. The central-DP convention (noise once on
+    #    the mean) is linear in the z ratio and is checked separately.
     z_vac = noise_multiplier_for_eps(1e18, 1e-5, 100)
     z_tight = noise_multiplier_for_eps(100.0, 1e-5, 100)
-    k_need = clients_for_sigma_eff(z_tight, z_vac, 5)
-    assert abs(client_sigma_eff(z_vac, 1e6, 5) - z_vac * 1e6 / 5.0) < 1e-18
-    assert k_need > 5.0
+    sigma_client = client_noise_std(z_tight, 1e6)
+    assert abs(sigma_client - noise_std_for_eps(100.0, 1e-5, 100, 1e6)) < 1e-6
+    local_std = local_avg_noise_std(z_vac, 1e6, 5)
+    assert abs(local_std - (SENSITIVITY_MULTIPLIER * z_vac * 1e6) / math.sqrt(5)) < 1e-18
+    k_local = clients_for_local_avg_noise(z_tight, z_vac, 5)
+    k_central = clients_for_central_avg_noise(z_tight, z_vac, 5)
+    assert abs(k_local - 5.0 * (z_tight / z_vac) ** 2) < 1e-6
+    assert abs(k_central - 5.0 * (z_tight / z_vac)) < 1e-9
+    assert k_local > k_central > 5.0
     print(
-        f"client-count scaling: z(eps=1e18,T=100)={z_vac:.6g} "
-        f"z(eps=100,T=100)={z_tight:.6g} "
-        f"sigma_eff(K=5,eps=1e18)={client_sigma_eff(z_vac, 1e6, 5):.6g} "
-        f"K for eps=100 at that sigma_eff={k_need:.6g}"
+        f"client-count local: multiplier={SENSITIVITY_MULTIPLIER:g} "
+        f"z(eps=1e18,T=100)={z_vac:.6g} z(eps=100,T=100)={z_tight:.6g} "
+        f"avg_std(K=5,eps=1e18)={local_std:.6g} "
+        f"K_local={k_local:.6g} K_central={k_central:.6g}"
     )

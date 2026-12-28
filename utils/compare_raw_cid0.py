@@ -127,6 +127,15 @@ def main():
             print(f"  {os.path.basename(path)} empty", flush=True)
             continue
         n_stored += int(frags.shape[0])
+        finite = torch.isfinite(frags.flatten(1)).all(1)
+        n_nan = int((~finite).sum())
+        if n_nan:
+            print(f"  {os.path.basename(path)} non-finite {n_nan}/{int(frags.shape[0])}",
+                  flush=True)
+        frags = frags[finite]
+        if frags.numel() == 0:
+            print(f"  {os.path.basename(path)} empty or NaN", flush=True)
+            continue
         live = frags.flatten(1).std(1) >= RG.BLANK_STD
         frags = frags[live]
         if frags.numel() == 0:
@@ -154,7 +163,13 @@ def main():
         del imgs, cand, lp, lp_j
 
     if n_usable == 0:
-        raise SystemExit("no usable fragments")
+        print("no usable fragments (empty or NaN)", flush=True)
+        return {
+            "status": "empty_or_nan",
+            "frag_dir": FRAG_DIR,
+            "n_usable": 0,
+            "n_stored": n_stored,
+        }
 
     sc0 = torch.cat(scores0)
     sc1 = torch.cat(scores1)
@@ -220,6 +235,18 @@ def main():
                 m[pick].tolist(), best_tiles, gt0_imgs)
     print(f"\nmontages (raw tile | client-0 image) -> {QA_OUT}/")
     print(f"done in {time.time()-t0:.0f}s")
+    return {
+        "status": "ok",
+        "frag_dir": FRAG_DIR,
+        "n_usable": n_usable,
+        "n_stored": n_stored,
+        "client0_hit_pct": n_in0 / n_usable * 100,
+        "ncc_client0_median": float(sc0.median()),
+        "ncc_null_median": float(sc1.median()),
+        "ncc_beats_null_pct": float((sc0 > sc1).float().mean()) * 100,
+        "lpips_median": float(lp.median()),
+        "ssim_median": float(ss.median()),
+    }
 
 
 if __name__ == "__main__":
