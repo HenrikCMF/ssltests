@@ -243,7 +243,8 @@ class FedClient(fl.client.NumPyClient):
                  norm: str = "bn",
                  norm_init: bool = False,
                  public_dataset: str = "none",
-                 public_batch: int = 128):
+                 public_batch: int = 128,
+                 public_aug: bool = False):
         self.cid          = int(cid)
         self.local_epochs = local_epochs
         # Rounds this client will participate in. fraction_fit=1.0 means every
@@ -264,12 +265,12 @@ class FedClient(fl.client.NumPyClient):
         #     _apply_layer_noise. This scale follows the observed update, so
         #     it is not an (eps, delta) guarantee.
         #   example — per-example DP-SGD on every local BYOL step. Each lot
-        #     is a Poisson sample. GroupNorm keeps examples independent.
-        #     Every trainable leaf is clipped to the same radius C. The K
-        #     layer sums share that lot's Poisson draw, so they are one
-        #     joint subsampled-Gaussian release of sensitivity C*sqrt(K).
-        #     Each layer is noised with multiplier z_joint*sqrt(K). The
-        #     upload is not noised again.
+        #     is a Poisson sample. GroupNorm, or BatchNorm with public-only
+        #     statistics, keeps examples independent. Every trainable leaf
+        #     is clipped to the same radius C. The K layer sums share that
+        #     lot's Poisson draw, so they are one joint subsampled-Gaussian
+        #     release of sensitivity C*sqrt(K). Each layer is noised with
+        #     multiplier z_joint*sqrt(K). The upload is not noised again.
         # Passing dp=True with dp_mode left unset keeps the client mechanism.
         if dp_mode is None:
             dp_mode = "client" if dp else "off"
@@ -361,16 +362,16 @@ class FedClient(fl.client.NumPyClient):
         # Reuse the per-process data object across rounds (see _DATA_CACHE).
         cache_key = (self.cid, num_partitions, batch_size, dataset, data_fraction,
                      strong_aug, ssl_method)
+        _dataset_cls = {
+            "tiny_imagenet": TinyImageNetBYOLClientData,
+            "cifar100": CIFAR100BYOLClientData,
+        }.get(dataset, CIFAR10BYOLClientData)
         data_obj = _DATA_CACHE.get(cache_key)
         if data_obj is None:
             global _DATASET_VERIFIED
             download = not _DATASET_VERIFIED
             _DATASET_VERIFIED = True
 
-            _dataset_cls = {
-                "tiny_imagenet": TinyImageNetBYOLClientData,
-                "cifar100": CIFAR100BYOLClientData,
-            }.get(dataset, CIFAR10BYOLClientData)
             data_obj = _dataset_cls(
                 num_clients=num_partitions,
                 cid=self.cid,
@@ -388,9 +389,9 @@ class FedClient(fl.client.NumPyClient):
             )
             _DATA_CACHE[cache_key] = data_obj
         self.train_loader, self.val_loader = data_obj.get_loaders()
-        # Davody et al. (arXiv:2006.10919) public reference block, built once per
-        # process and shared by every round. Only valid with per-example DP, and it
-        # requires BatchNorm (a GroupNorm encoder has no batch statistics to fix).
+        # Public reference block, built once per process and shared by every
+        # round. Only valid with per-example DP, and it requires BatchNorm
+        # (a GroupNorm encoder has no batch statistics to replace).
         self.public_source = None
         key = str(public_dataset or "").strip().lower()
         if key not in ("", "none", "off", "0"):
@@ -405,20 +406,28 @@ class FedClient(fl.client.NumPyClient):
                     "normalisation has no batch statistics for the block to stabilise."
                 )
             from utils.public_dp import PublicBatchSource, build_public_batch
-            # The public block must match the PRIVATE input geometry, because it is
-            # concatenated onto the private lot and shares BatchNorm statistics with
-            # it. That is derived from the private dataset, not from the public one.
+            # The public block must match the PRIVATE input geometry, because
+            # BatchNorm statistics measured on it later normalize private
+            # images of that size. Derived from the private dataset.
             _private_img = 64 if dataset == "tiny_imagenet" else 32
+            # PUBLIC_AUG=1 reuses the private BYOL training transform so the
+            # public block sees the same view distribution as the private lots.
+            _pub_tfm = None
+            if public_aug:
+                _pub_tfm = _dataset_cls._build_byol_transform(
+                    train=True, strong_aug=strong_aug
+                )
             _pub = build_public_batch(
                 dataset=key, size=public_batch, img_size=_private_img,
-                data_dir="./data", device=DEVICE,
+                data_dir="./data", device=DEVICE, transform=_pub_tfm,
             )
             if _pub is not None:
                 self.public_source = PublicBatchSource(_pub)
                 if self.cid == 0:
+                    aug = "byol" if public_aug else "none"
                     print(f"[DP-PUBLIC] M={_pub.shape[0]} public images from "
-                          f"{key} at {_pub.shape[-1]}px (feeds BatchNorm, excluded "
-                          f"from the loss)", flush=True)
+                          f"{key} at {_pub.shape[-1]}px aug={aug} (BatchNorm "
+                          f"statistics only)", flush=True)
         if self.dp_mode == "example" and self.norm == "bn" and self.public_source is None:
             raise ValueError(
                 "DP_MODE=example with NORM=bn requires PUBLIC_DATASET. "
@@ -498,7 +507,7 @@ class FedClient(fl.client.NumPyClient):
                 persist_models=self.use_compile,
                 use_async_save=self.use_async_save,
                 example_dp=self.example_dp,
-                public_source=getattr(self, "public_source", None),
+                public_source=self.public_source,
             )
 
     def _setup_example_dp(self, batch_size: int, model, predictor) -> None:
@@ -583,11 +592,6 @@ class FedClient(fl.client.NumPyClient):
             noise_multiplier=self.example_z,
             calibrate=self.dp_calibrate,
             lot_size=lot,
-            # Public reference block (Davody et al.): these rows ride along in the
-            # forward for BatchNorm but are outside the private release, so the norm
-            # machinery must not include them. The prefix is the public block size M.
-            public_prefix=(0 if self.public_source is None
-                           else len(self.public_source)),
             poisson=True,
             sample_rate=q,
         )

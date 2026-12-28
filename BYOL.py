@@ -158,10 +158,10 @@ class SimpleBYOL:
         # Per-example DP-SGD, or None. The non-DP step below is unchanged
         # when this is None. See example_dp.py.
         self.example_dp = example_dp
-        # Davody et al. (arXiv:2006.10919) public reference block, or None. When
-        # set, each lot is prefixed with M fixed public images that feed BatchNorm
-        # but are excluded from the loss, so BN statistics stop being a function of
-        # the private lot. Only meaningful with example_dp. See utils/public_dp.py.
+        # Fixed public reference block, or None. When set, each local step
+        # writes BatchNorm running stats from this block alone and then
+        # normalizes the private lot with those constants. Only meaningful
+        # with example_dp. See utils/public_dp.py.
         self.public_source = public_source
         if public_source is not None and example_dp is None:
             raise ValueError(
@@ -354,30 +354,17 @@ class SimpleBYOL:
                     "example DP with BatchNorm requires a public reference block. "
                     "Use NORM=gn otherwise."
                 )
-            # With a public block BatchNorm stays in train mode: batch statistics
-            # are computed over private+public together, with the public part fixed.
             example_dp.attach(self.online_encoder, self.predictor)
+        public_bn = None
+        if public_source is not None and example_dp is not None:
+            from utils.public_dp import PublicOnlyBN
+            public_bn = PublicOnlyBN(
+                self.online_encoder, self.predictor, self.target_encoder
+            )
         # Optimizer state was parked on CPU by load() (so it didn't occupy GPU during
         # the blend); bring it onto the training device now, before any step().
         try:
             self._optimizer_state_to(self.online_device)
-            # Snapshot BatchNorm running stats when a public block is in use. BN is
-            # in train mode for this path, so those buffers move with the private
-            # lot. They ARE part of the uploaded state dict (42 float entries on the
-            # BN encoder), so letting them travel would be an un-noised second
-            # release of exactly the quantity the clip is meant to protect. Restored
-            # after training, so the upload carries only the noised weight deltas.
-            bn_snapshot = None
-            if public_source is not None and example_dp is not None:
-                bn_snapshot = []
-                for root in (self.online_encoder, self.predictor):
-                    for m in root.modules():
-                        if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d)) and m.running_mean is not None:
-                            bn_snapshot.append((
-                                m,
-                                m.running_mean.detach().clone(),
-                                m.running_var.detach().clone(),
-                            ))
             total_global_steps  = self.total_rounds * self.local_epochs * self.dataset_len
             current_global_step = (server_round - 1) * self.local_epochs * self.dataset_len
 
@@ -409,16 +396,11 @@ class SimpleBYOL:
                     x2 = x2.to(self.online_device, non_blocking=True)
                     self.optimizer.zero_grad(set_to_none=True)
 
-                    # Davody et al. Algorithm 1: prefix the lot with the fixed
-                    # public block of size M. Those rows shape BatchNorm and are
-                    # cut out of the loss, so they are not part of the private
-                    # per-example gradient. The prefix length is M, not the
-                    # private lot size.
-                    if public_source is not None:
-                        pub = public_source.fixed_block()
-                        example_dp.public_prefix = int(pub.shape[0])
-                        x1 = torch.cat([pub.to(x1.device), x1], dim=0)
-                        x2 = torch.cat([pub.to(x2.device), x2], dim=0)
+                    # Public-only BatchNorm: write every BN layer's running
+                    # stats from the public block, then freeze those layers so
+                    # the private lot is normalized with constants.
+                    if public_bn is not None:
+                        self._refresh_public_bn(public_bn, public_source)
 
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp):
                         z1_online = self.online_encoder(x1, normalize=False)
@@ -434,10 +416,6 @@ class SimpleBYOL:
                         # and what both paths log. Per-example DP clips ∇ℓ_i of
                         # this sum, not ∇(ℓ_i / B).
                         per = self._byol_loss(p1, z2_target) + self._byol_loss(p2, z1_target)
-                        if public_source is not None:
-                            # Drop the public rows: they fed the statistics, they are
-                            # not part of the private empirical risk being minimised.
-                            per = per[example_dp.public_prefix:]
                         loss = per.mean()
 
                     # bf16 has sufficient dynamic range — no GradScaler needed.
@@ -458,15 +436,12 @@ class SimpleBYOL:
                     total_loss  += loss.item()
                     num_batches += 1
 
+            # One last public refresh so the uploaded running buffers match the
+            # weights after the final optimizer step.
+            if public_bn is not None:
+                self._refresh_public_bn(public_bn, public_source)
             return total_loss / max(1, num_batches)
         finally:
-            if bn_snapshot is not None:
-                # Undo the train-mode BatchNorm drift before the round's parameters
-                # are read for upload. Done in `finally` so an exception mid-round
-                # cannot leave private-derived statistics in the state dict.
-                for module, mean, var in bn_snapshot:
-                    module.running_mean.copy_(mean)
-                    module.running_var.copy_(var)
             if example_dp is not None:
                 example_dp.close()
 
@@ -516,6 +491,18 @@ class SimpleBYOL:
     # ------------------------------------------------------------------ #
     # Private helpers
     # ------------------------------------------------------------------ #
+
+    def _refresh_public_bn(self, public_bn, public_source) -> None:
+        pub = public_source.fixed_block().to(self.online_device, non_blocking=True)
+
+        def _public_forward():
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=self.use_amp):
+                z = self.online_encoder(pub, normalize=False)
+                self.predictor(z)
+                xt = pub.to(self.target_device, non_blocking=True)
+                self.target_encoder(xt, normalize=False)
+
+        public_bn.refresh(_public_forward)
 
     @staticmethod
     def _byol_loss(p, z):

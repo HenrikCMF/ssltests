@@ -198,9 +198,13 @@ class BYOLClientData:
         if ssl_method == "orchestra":
             self.train_transform, self.train_transform_prime = self._build_orchestra_transforms()
         else:
-            self.train_transform = self._build_byol_transform(train=True)
+            self.train_transform = type(self)._build_byol_transform(
+                train=True, strong_aug=self.strong_aug
+            )
             self.train_transform_prime = None
-        self.val_transform = self._build_byol_transform(train=False)
+        self.val_transform = type(self)._build_byol_transform(
+            train=False, strong_aug=self.strong_aug
+        )
 
         self._maybe_setup()          # subclass hook (e.g. TinyImageNet download)
         self._prepare_datasets()     # template method using subclass data hooks
@@ -211,15 +215,16 @@ class BYOLClientData:
     # ------------------------------------------------------------------ #
     # Transforms
     # ------------------------------------------------------------------ #
-    def _build_byol_transform(self, train: bool):
+    @classmethod
+    def _build_byol_transform(cls, train: bool, strong_aug: bool = False):
         """BYOL-ish transforms sized/normalized per the subclass's class attrs.
 
-        When self.strong_aug is True, every augmentation is scaled up ~2x:
+        When strong_aug is True, every augmentation is scaled up ~2x:
         crop min-scale 0.2->0.1, ColorJitter (0.8,0.8,0.8,0.2)->(1.6,1.6,1.6,0.4),
         grayscale p 0.2->0.4, and (where USE_BLUR) blur apply-p 0.5->1.0.
         Horizontal flip stays at p=0.5 (already symmetric / max-entropy).
         """
-        if self.strong_aug:
+        if strong_aug:
             color_jitter = T.ColorJitter(1.6, 1.6, 1.6, 0.4)
             crop_min_scale, grayscale_p, blur_p = 0.1, 0.4, 1.0
         else:
@@ -228,28 +233,28 @@ class BYOLClientData:
 
         if train:
             ops = [
-                T.RandomResizedCrop(self.IMG_SIZE, scale=(crop_min_scale, 1.0)),
+                T.RandomResizedCrop(cls.IMG_SIZE, scale=(crop_min_scale, 1.0)),
                 T.RandomHorizontalFlip(),  # with 0.5 probability
                 T.RandomApply([color_jitter], p=0.8),
                 T.RandomGrayscale(p=grayscale_p),
             ]
-            if self.USE_BLUR:
+            if cls.USE_BLUR:
                 ops.append(
                     T.RandomApply(
-                        [T.GaussianBlur(kernel_size=self.BLUR_KERNEL, sigma=(0.1, 2.0))],
+                        [T.GaussianBlur(kernel_size=cls.BLUR_KERNEL, sigma=(0.1, 2.0))],
                         p=blur_p,
                     )
                 )
-            ops += [T.ToTensor(), T.Normalize(mean=self.MEAN, std=self.STD)]
+            ops += [T.ToTensor(), T.Normalize(mean=cls.MEAN, std=cls.STD)]
             return T.Compose(ops)
 
         # "Validation" view: deterministic resize/crop, still produces two views
         # for BYOL-style evaluation.
         return T.Compose([
-            T.Resize(self.IMG_SIZE),
-            T.CenterCrop(self.IMG_SIZE),
+            T.Resize(cls.IMG_SIZE),
+            T.CenterCrop(cls.IMG_SIZE),
             T.ToTensor(),
-            T.Normalize(mean=self.MEAN, std=self.STD),
+            T.Normalize(mean=cls.MEAN, std=cls.STD),
         ])
 
     def _build_orchestra_transforms(self):
