@@ -264,12 +264,12 @@ class FedClient(fl.client.NumPyClient):
         #     _apply_layer_noise. This scale follows the observed update, so
         #     it is not an (eps, delta) guarantee.
         #   example — per-example DP-SGD on every local BYOL step. Each lot
-        #     is a Poisson sample. GroupNorm keeps examples independent.
-        #     Every trainable leaf is clipped to the same radius C. The K
-        #     layer sums share that lot's Poisson draw, so they are one
-        #     joint subsampled-Gaussian release of sensitivity C*sqrt(K).
-        #     Each layer is noised with multiplier z_joint*sqrt(K). The
-        #     upload is not noised again.
+        #     is a Poisson sample. GroupNorm, or BatchNorm with public-only
+        #     statistics, keeps examples independent. Every trainable leaf
+        #     is clipped to the same radius C. The K layer sums share that
+        #     lot's Poisson draw, so they are one joint subsampled-Gaussian
+        #     release of sensitivity C*sqrt(K). Each layer is noised with
+        #     multiplier z_joint*sqrt(K). The upload is not noised again.
         # Passing dp=True with dp_mode left unset keeps the client mechanism.
         if dp_mode is None:
             dp_mode = "client" if dp else "off"
@@ -388,9 +388,9 @@ class FedClient(fl.client.NumPyClient):
             )
             _DATA_CACHE[cache_key] = data_obj
         self.train_loader, self.val_loader = data_obj.get_loaders()
-        # Davody et al. (arXiv:2006.10919) public reference block, built once per
-        # process and shared by every round. Only valid with per-example DP, and it
-        # requires BatchNorm (a GroupNorm encoder has no batch statistics to fix).
+        # Public reference block, built once per process and shared by every
+        # round. Only valid with per-example DP, and it requires BatchNorm
+        # (a GroupNorm encoder has no batch statistics to replace).
         self.public_source = None
         key = str(public_dataset or "").strip().lower()
         if key not in ("", "none", "off", "0"):
@@ -405,9 +405,9 @@ class FedClient(fl.client.NumPyClient):
                     "normalisation has no batch statistics for the block to stabilise."
                 )
             from utils.public_dp import PublicBatchSource, build_public_batch
-            # The public block must match the PRIVATE input geometry, because it is
-            # concatenated onto the private lot and shares BatchNorm statistics with
-            # it. That is derived from the private dataset, not from the public one.
+            # The public block must match the PRIVATE input geometry, because
+            # BatchNorm statistics measured on it later normalize private
+            # images of that size. Derived from the private dataset.
             _private_img = 64 if dataset == "tiny_imagenet" else 32
             _pub = build_public_batch(
                 dataset=key, size=public_batch, img_size=_private_img,
@@ -417,8 +417,8 @@ class FedClient(fl.client.NumPyClient):
                 self.public_source = PublicBatchSource(_pub)
                 if self.cid == 0:
                     print(f"[DP-PUBLIC] M={_pub.shape[0]} public images from "
-                          f"{key} at {_pub.shape[-1]}px (feeds BatchNorm, excluded "
-                          f"from the loss)", flush=True)
+                          f"{key} at {_pub.shape[-1]}px (BatchNorm statistics "
+                          f"only)", flush=True)
         if self.dp_mode == "example" and self.norm == "bn" and self.public_source is None:
             raise ValueError(
                 "DP_MODE=example with NORM=bn requires PUBLIC_DATASET. "
@@ -583,11 +583,7 @@ class FedClient(fl.client.NumPyClient):
             noise_multiplier=self.example_z,
             calibrate=self.dp_calibrate,
             lot_size=lot,
-            # Public reference block (Davody et al.): these rows ride along in the
-            # forward for BatchNorm but are outside the private release, so the norm
-            # machinery must not include them. The prefix is the public block size M.
-            public_prefix=(0 if self.public_source is None
-                           else len(self.public_source)),
+            public_prefix=0,
             poisson=True,
             sample_rate=q,
         )

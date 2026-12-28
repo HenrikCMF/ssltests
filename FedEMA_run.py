@@ -66,22 +66,22 @@ if BYOL_WD < 0.0:
     raise ValueError(f"BYOL_WD must be >= 0, got {BYOL_WD}")
 
 SSL_METHOD         = os.getenv("SSL_METHOD", "byol")  # "byol" | "orchestra"
+# Fixed public images whose BatchNorm statistics normalize the private lot.
+# Requires DP_MODE=example and NORM=bn. The public set must be DISJOINT from
+# the private partitions. M=128 is the CIFAR-10 default.
+PUBLIC_DATASET     = os.getenv("PUBLIC_DATASET", "none")
+PUBLIC_BATCH       = int(os.getenv("PUBLIC_BATCH", "128"))
+_public_on = str(PUBLIC_DATASET).strip().lower() not in ("", "none", "off", "0")
 # Example-level DP needs batch-independent normalisation. Unset NORM therefore
-# selects GroupNorm for DP_MODE=example and BatchNorm otherwise.
+# selects BatchNorm when a public set is provided, GroupNorm otherwise.
 if DP_MODE == "example" and os.getenv("NORM", "").strip() == "":
-    NORM = "gn"
+    NORM = "bn" if _public_on else "gn"
 else:
     NORM = norm_from_env()  # "bn" (default) | "gn"
 # Richemond et al. Sec. 3.2 BN-statistics init for the GN+WS model. Reads the
 # private batch, so a run using it is NOT private unless the init is accounted
 # for. Off by default; only applies when NORM=gn.
 NORM_INIT          = os.getenv("NORM_INIT", "0") == "1"
-# Davody et al. (arXiv:2006.10919): fixed public images prepended to each lot so
-# BatchNorm statistics stop being a function of the private batch, making
-# per-example DP-SGD valid. Requires DP_MODE=example and NORM=bn. The public set
-# must be DISJOINT from the private partitions. M=128 is the paper CIFAR-10 value.
-PUBLIC_DATASET     = os.getenv("PUBLIC_DATASET", "none")
-PUBLIC_BATCH       = int(os.getenv("PUBLIC_BATCH", "128"))
 
 ORCHESTRA_BASE_LR  = 0.01
 ORCHESTRA_REF_BATCH = 256

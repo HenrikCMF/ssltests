@@ -5,10 +5,10 @@ q = expected_lot / dataset_size. Empty lots skip the optimizer step and
 release nothing.
 
 GroupNorm keeps example i's gradient independent of example j, which is what
-makes the per-example clip well defined. GroupNorm is the training default
-under DP: it has no batch statistics, so the clip does not depend on a public
-reference set. A public-reference BatchNorm path remains available when a
-fixed public block is prepended to every lot.
+makes the per-example clip well defined. GroupNorm is the default when no
+public set is given: it has no batch statistics. With a public reference
+block, BatchNorm uses public-only mean and variance, so the affine clip is
+exact and neighbor-independent.
 
 Each trainable leaf module is one layer. For every example, that layer's
 gradient is clipped to the same radius C. A high-norm layer therefore cannot
@@ -94,11 +94,9 @@ class ExampleDP:
         self.lot_size = None if lot_size is None else int(lot_size)
         self.poisson = bool(poisson)
         self.sample_rate = None if sample_rate is None else float(sample_rate)
-        # Davody et al. (arXiv:2006.10919): the forward batch carries `public_prefix`
-        # fixed public images ahead of the private lot. They receive gradient only
-        # through BatchNorm's statistics, so their per-example norm is not part of the
-        # private release and must be sliced off before any norm is formed. Zero for
-        # the plain (no public block) path, where this is a no-op.
+        # Kept at 0 on the public-only BatchNorm path: the private forward
+        # sees only the private lot. A non-zero prefix still slices leading
+        # rows out of captured activations if a caller concatenates a block.
         self.public_prefix = int(public_prefix)
         if self.public_prefix < 0:
             raise ValueError(f"public_prefix must be >= 0, got {self.public_prefix}")
@@ -541,22 +539,11 @@ class ExampleDP:
         return norm_sq
 
     def _bn_stats(self, module: nn.Module, pairs, batch: int):
-        if module.training and self.public_prefix == 0:
+        if module.training:
             raise RuntimeError(
                 "BatchNorm is in train mode, so this batch's statistics mix "
-                "examples. Example DP with BatchNorm needs a public reference block."
+                "examples. Example DP with BatchNorm needs public-only statistics."
             )
-        if module.training:
-            # Public-reference path (Davody et al.). BN is intentionally in train
-            # mode, so the gradient w.r.t. the affine parameters flows through BATCH
-            # statistics, which the private lot still influences at order B/(B+M).
-            # Using the running statistics here is therefore an APPROXIMATION of the
-            # affine gradient, not the exact per-example one: it treats the
-            # normalisation as if it were fixed at the pre-round values. The error
-            # shrinks as M grows (measured: dependence falls 17x at M=128 vs M=0 in
-            # the test harness) but never reaches zero, which is precisely why the
-            # paper's guarantee is approximate. Recorded so it is not overclaimed.
-            self._paths.append("bn-approx")
         if module.running_mean is None or module.running_var is None:
             raise RuntimeError("BatchNorm has no running buffers")
         mean = module.running_mean.detach().float()
@@ -1304,11 +1291,206 @@ def _check_byol_wiring() -> None:
     print("example_dp: BYOL wiring passed")
 
 
+def _bn_buffers(roots):
+    out = []
+    for root in roots:
+        for module in root.modules():
+            if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
+                tracked = (
+                    None if module.num_batches_tracked is None
+                    else module.num_batches_tracked.detach().clone()
+                )
+                out.append((
+                    module.running_mean.detach().clone(),
+                    module.running_var.detach().clone(),
+                    tracked,
+                ))
+    return out
+
+
 def _check_byol_public_bn() -> None:
-    """Public-prefix loss slice must keep B private rows when B != M."""
+    """Public-only BatchNorm: private lots of any size, public running stats."""
     from BYOL import SimpleBYOL
+    from utils.public_dp import PublicOnlyBN
 
     torch.manual_seed(2)
+
+    class _Enc(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 2, 3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(2)
+            self.relu = nn.ReLU(inplace=True)
+            self.fc = nn.Linear(2 * 4 * 4, 3)
+
+        def forward(self, x, normalize=False):
+            h = self.relu(self.bn(self.conv(x)))
+            return self.fc(h.flatten(1))
+
+    class _PublicStub:
+        def __init__(self, block):
+            self.block = block
+
+        def fixed_block(self):
+            return self.block
+
+    def build():
+        online = _Enc()
+        target = _Enc()
+        target.load_state_dict(online.state_dict())
+        predictor = nn.Sequential(
+            nn.Linear(3, 4),
+            nn.BatchNorm1d(4),
+            nn.ReLU(inplace=True),
+            nn.Linear(4, 3),
+        )
+        public = _PublicStub(torch.randn(3, 1, 4, 4))
+        dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4)
+        trainer = SimpleBYOL(
+            online_encoder=online,
+            target_encoder=target,
+            predictor=predictor,
+            lr=0.05,
+            weight_decay=0.0,
+            local_epochs=1,
+            dataset_len=2,
+            total_rounds=1,
+            example_dp=dp,
+            public_source=public,
+        )
+        return trainer, dp, online, target, predictor, public
+
+    trainer, dp, online, target, predictor, public = build()
+    before = [p.detach().clone() for p in list(online.parameters()) + list(predictor.parameters())]
+    lots = [
+        (torch.randn(5, 1, 4, 4), torch.randn(5, 1, 4, 4)),
+        (torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4)),
+    ]
+    loss = trainer.train(lots, epochs=1, server_round=1.0)
+    assert loss == loss and loss > 0.0
+    stats = dp.consume_stats()
+    assert stats["n"] == 7, stats
+    after = list(online.parameters()) + list(predictor.parameters())
+    assert any(not torch.equal(a, b) for a, b in zip(before, after)), (
+        "trainable weights did not update"
+    )
+    moved = False
+    for mean, var, _tracked in _bn_buffers((online, predictor, target)):
+        if not torch.equal(mean, torch.zeros_like(mean)) or not torch.equal(var, torch.ones_like(var)):
+            moved = True
+    assert moved, "public-only BatchNorm left running stats at the init values"
+    print("example_dp: public BatchNorm slice passed")
+
+    # Same init, lr=0, two private datasets: uploaded BN buffers match.
+    torch.manual_seed(2)
+    trainer_a, dp_a, online_a, target_a, pred_a, public_a = build()
+    trainer_a.lr = 0.0
+    for g in trainer_a.optimizer.param_groups:
+        g["lr"] = 0.0
+    torch.manual_seed(2)
+    trainer_b, dp_b, online_b, target_b, pred_b, public_b = build()
+    trainer_b.lr = 0.0
+    for g in trainer_b.optimizer.param_groups:
+        g["lr"] = 0.0
+    public_b.block = public_a.block
+    lots_a = [
+        (torch.randn(5, 1, 4, 4), torch.randn(5, 1, 4, 4)),
+        (torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4)),
+    ]
+    lots_b = [
+        (torch.randn(5, 1, 4, 4) * 3.0, torch.randn(5, 1, 4, 4) * -2.0),
+        (torch.randn(4, 1, 4, 4), torch.randn(4, 1, 4, 4)),
+    ]
+    trainer_a.train(lots_a, epochs=1, server_round=1.0)
+    trainer_b.train(lots_b, epochs=1, server_round=1.0)
+    buf_a = _bn_buffers((online_a, pred_a, target_a))
+    buf_b = _bn_buffers((online_b, pred_b, target_b))
+    for (ma, va, ta), (mb, vb, tb) in zip(buf_a, buf_b):
+        assert torch.equal(ma, mb) and torch.equal(va, vb), (
+            "uploaded BatchNorm stats changed with the private dataset"
+        )
+        if ta is not None:
+            assert torch.equal(ta, tb)
+    dp_a.close()
+    dp_b.close()
+    print("example_dp: public BatchNorm buffers invariant to private data")
+
+    # Neighbor independence and ghost-clip match on public-only eval BN.
+    class _BNNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(1, 2, 3, padding=1, bias=False)
+            self.bn = nn.BatchNorm2d(2)
+            self.fc = nn.Linear(2 * 4 * 4, 3)
+
+        def forward(self, x):
+            h = self.bn(self.conv(x)).relu()
+            return self.fc(h.flatten(1))
+
+    torch.manual_seed(4)
+    net = _BNNet()
+    pub = torch.randn(6, 1, 4, 4)
+    helper = PublicOnlyBN(net)
+    helper.refresh(lambda: net(pub))
+    x1 = torch.randn(4, 1, 4, 4)
+    x2 = torch.randn(4, 1, 4, 4)
+    x1[0].fill_(0.2)
+    x2[0].fill_(-0.1)
+
+    def index0(a, b):
+        net.zero_grad(set_to_none=True)
+        _two_view_loss(net, a, b)[0].backward()
+        return _flat(net)
+
+    alt1 = x1.clone()
+    alt2 = x2.clone()
+    alt1[1:].mul_(-0.4)
+    alt2[1:].mul_(0.7)
+    g0 = index0(x1, x2)
+    g0_alt = index0(alt1, alt2)
+    cosine = float(torch.dot(g0, g0_alt) / (g0.norm() * g0_alt.norm() + 1e-12))
+    max_abs = float((g0 - g0_alt).abs().max())
+    assert cosine == 1.0 or abs(cosine - 1.0) < 1e-6, cosine
+    assert max_abs < 1e-6, max_abs
+
+    micro = _micro_grads(net, x1, x2)
+    clip = float(micro.norm(dim=1).median())
+    manual = _per_layer_clipped_mean(net, x1, x2, clip)
+    bn_dp = ExampleDP(clip=clip, noise_multiplier=0.0, lot_size=4)
+    bn_dp.attach(net)
+    norms = bn_dp.private_backward(_two_view_loss(net, x1, x2))
+    assert torch.allclose(norms.cpu(), micro.norm(dim=1), rtol=1e-5, atol=1e-6), (
+        f"public-only BN ghost norms {norms.cpu()} vs microbatch {micro.norm(dim=1)}"
+    )
+    assert torch.allclose(_flat(net), manual, rtol=1e-5, atol=1e-5), (
+        "public-only BN clipped grads diverged from the microbatch clip"
+    )
+    assert "bn" in bn_dp._paths, bn_dp._paths
+    bn_params = [p for n, p in net.named_parameters() if "bn" in n]
+    bn_micro = []
+    for i in range(x1.shape[0]):
+        net.zero_grad(set_to_none=True)
+        _two_view_loss(net, x1[i : i + 1], x2[i : i + 1]).sum().backward()
+        bn_micro.append(_flat_params(bn_params))
+    bn_micro = torch.stack(bn_micro)
+    bn_clip = ExampleDP(clip=1e6, noise_multiplier=0.0, lot_size=4)
+    bn_clip.attach(net)
+    bn_clip.private_backward(_two_view_loss(net, x1, x2))
+    assert torch.allclose(_flat_params(bn_params), bn_micro.mean(dim=0), rtol=1e-5, atol=1e-6), (
+        "public-only BN affine grads diverged from the microbatch mean"
+    )
+    bn_dp.close()
+    bn_clip.close()
+    print(
+        f"example_dp: public-only BN neighbor cosine={cosine:.6f} max_abs={max_abs:.3g}"
+    )
+
+
+def _check_calibrate_public_bn() -> None:
+    """DP_CALIBRATE path: public-only BN, no clip, no noise, weights move."""
+    from BYOL import SimpleBYOL
+
+    torch.manual_seed(5)
 
     class _Enc(nn.Module):
         def __init__(self):
@@ -1338,45 +1520,26 @@ def _check_byol_public_bn() -> None:
         nn.ReLU(inplace=True),
         nn.Linear(4, 3),
     )
-    public = _PublicStub(torch.randn(3, 1, 4, 4))
-    dp = ExampleDP(clip=1.0, noise_multiplier=0.0, lot_size=4)
+    dp = ExampleDP(clip=1.0, noise_multiplier=0.0, calibrate=True, lot_size=4)
     trainer = SimpleBYOL(
         online_encoder=online,
         target_encoder=target,
         predictor=predictor,
         lr=0.05,
         local_epochs=1,
-        dataset_len=2,
+        dataset_len=1,
         total_rounds=1,
         example_dp=dp,
-        public_source=public,
+        public_source=_PublicStub(torch.randn(4, 1, 4, 4)),
     )
-    bn_before = []
-    for root in (online, predictor):
-        for module in root.modules():
-            if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
-                bn_before.append((
-                    module,
-                    module.running_mean.detach().clone(),
-                    module.running_var.detach().clone(),
-                ))
-    before = [p.detach().clone() for p in list(online.parameters()) + list(predictor.parameters())]
-    lots = [
-        (torch.randn(5, 1, 4, 4), torch.randn(5, 1, 4, 4)),
-        (torch.randn(2, 1, 4, 4), torch.randn(2, 1, 4, 4)),
-    ]
-    loss = trainer.train(lots, epochs=1, server_round=1.0)
+    before = online.fc.weight.detach().clone()
+    batch = torch.randn(4, 1, 4, 4)
+    loss = trainer.train([(batch, batch)], epochs=1, server_round=1.0)
     assert loss == loss and loss > 0.0
+    assert not torch.equal(online.fc.weight, before)
     stats = dp.consume_stats()
-    assert stats["n"] == 7, stats
-    after = list(online.parameters()) + list(predictor.parameters())
-    assert any(not torch.equal(a, b) for a, b in zip(before, after)), (
-        "trainable weights did not update"
-    )
-    for module, mean, var in bn_before:
-        assert torch.equal(module.running_mean, mean), "BatchNorm running_mean was not restored"
-        assert torch.equal(module.running_var, var), "BatchNorm running_var was not restored"
-    print("example_dp: public BatchNorm slice passed")
+    assert stats["n"] == 4, stats
+    print("example_dp: public-only BN calibrate passed")
 
 
 def _captured_tensors(dp: ExampleDP) -> list:
@@ -1448,3 +1611,4 @@ if __name__ == "__main__":
     _check_chunked_conv()
     _check_byol_wiring()
     _check_byol_public_bn()
+    _check_calibrate_public_bn()
