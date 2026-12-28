@@ -129,67 +129,35 @@ def noise_std_for_eps(eps: float, delta: float, rounds: int, clip: float) -> flo
     return noise_multiplier_for_eps(eps, delta, rounds) * sensitivity
 
 
-def client_noise_std(z: float, clip: float) -> float:
-    """Per-client Gaussian std of the implemented local mechanism.
+class AggregateNoise:
+    """Aggregate noise after K clients. Subclasses set the K exponent.
 
-    `_apply_client_noise` draws N(0, sigma^2) with
-    sigma = noise_std_for_eps(...) = SENSITIVITY_MULTIPLIER * z * C.
+    `_apply_client_noise` uses sigma = SENSITIVITY_MULTIPLIER * z * C.
+    Local averaging of K independent draws scales as K**0.5. The central
+    convention adds noise once to the mean and scales as K.
     """
-    if clip <= 0.0:
-        raise ValueError(f"clip must be > 0, got {clip}")
-    if z < 0.0:
-        raise ValueError(f"noise multiplier must be >= 0, got {z}")
-    return SENSITIVITY_MULTIPLIER * float(z) * float(clip)
+
+    exponent = 1.0
+
+    def avg_std(self, z: float, clip: float, n_clients: int) -> float:
+        sigma = SENSITIVITY_MULTIPLIER * float(z) * float(clip)
+        return sigma / (float(n_clients) ** self.exponent)
+
+    def clients_to_match(self, z_target: float, z_ref: float, n_ref: int) -> float:
+        ratio = float(z_target) / float(z_ref)
+        return float(n_ref) * (ratio ** (1.0 / self.exponent))
 
 
-def local_avg_noise_std(z: float, clip: float, n_clients: int) -> float:
-    """Std of the mean of K independent local Gaussians: sigma / sqrt(K).
+class LocalAggregateNoise(AggregateNoise):
+    """Implemented local mechanism: FedAvg of K independent client Gaussians."""
 
-    Each client adds its own independent N(0, sigma^2 I) with
-    sigma = SENSITIVITY_MULTIPLIER * z * C. FedAvg averages those K
-    releases, so the aggregate noise std falls as 1/sqrt(K). Matching a
-    reference noise scale therefore needs K to grow with the square of
-    the z ratio.
-    """
-    if n_clients < 1:
-        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
-    return client_noise_std(z, clip) / math.sqrt(n_clients)
+    exponent = 0.5
 
 
-def clients_for_local_avg_noise(z_target: float, z_ref: float, n_ref: int) -> float:
-    """K such that sigma(z_target)/sqrt(K) equals sigma(z_ref)/sqrt(n_ref)."""
-    if n_ref < 1:
-        raise ValueError(f"n_ref must be >= 1, got {n_ref}")
-    if z_ref <= 0.0:
-        raise ValueError(f"z_ref must be > 0, got {z_ref}")
-    if z_target < 0.0:
-        raise ValueError(f"z_target must be >= 0, got {z_target}")
-    ratio = float(z_target) / float(z_ref)
-    return float(n_ref) * ratio * ratio
+class CentralAggregateNoise(AggregateNoise):
+    """Central-DP convention: noise added once to the aggregate mean."""
 
-
-def central_avg_noise_std(z: float, clip: float, n_clients: int) -> float:
-    """Central-DP convention: noise added once to the aggregate mean.
-
-    Replacing one client's clipped update changes the mean by at most
-    SENSITIVITY_MULTIPLIER * C / K, so the Gaussian std is
-    z * SENSITIVITY_MULTIPLIER * C / K. This is not the implemented
-    mechanism; it is reported so the two conventions can be compared.
-    """
-    if n_clients < 1:
-        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
-    return client_noise_std(z, clip) / float(n_clients)
-
-
-def clients_for_central_avg_noise(z_target: float, z_ref: float, n_ref: int) -> float:
-    """K such that z_target / K equals z_ref / n_ref (central-DP convention)."""
-    if n_ref < 1:
-        raise ValueError(f"n_ref must be >= 1, got {n_ref}")
-    if z_ref <= 0.0:
-        raise ValueError(f"z_ref must be > 0, got {z_ref}")
-    if z_target < 0.0:
-        raise ValueError(f"z_target must be >= 0, got {z_target}")
-    return float(n_ref) * float(z_target) / float(z_ref)
+    exponent = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -603,12 +571,12 @@ if __name__ == "__main__":
     #    the mean) is linear in the z ratio and is checked separately.
     z_vac = noise_multiplier_for_eps(1e18, 1e-5, 100)
     z_tight = noise_multiplier_for_eps(100.0, 1e-5, 100)
-    sigma_client = client_noise_std(z_tight, 1e6)
-    assert abs(sigma_client - noise_std_for_eps(100.0, 1e-5, 100, 1e6)) < 1e-6
-    local_std = local_avg_noise_std(z_vac, 1e6, 5)
+    local = LocalAggregateNoise()
+    central = CentralAggregateNoise()
+    local_std = local.avg_std(z_vac, 1e6, 5)
     assert abs(local_std - (SENSITIVITY_MULTIPLIER * z_vac * 1e6) / math.sqrt(5)) < 1e-18
-    k_local = clients_for_local_avg_noise(z_tight, z_vac, 5)
-    k_central = clients_for_central_avg_noise(z_tight, z_vac, 5)
+    k_local = local.clients_to_match(z_tight, z_vac, 5)
+    k_central = central.clients_to_match(z_tight, z_vac, 5)
     assert abs(k_local - 5.0 * (z_tight / z_vac) ** 2) < 1e-6
     assert abs(k_central - 5.0 * (z_tight / z_vac)) < 1e-9
     assert k_local > k_central > 5.0

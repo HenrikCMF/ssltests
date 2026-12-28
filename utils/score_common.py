@@ -1,9 +1,4 @@
-"""Constants and device helper used by the fragment scoring scripts.
-
-The inverter pipeline that used to live in this module was removed. The
-remaining scorers only read DATA_DIR, SEED, CIFAR_MEAN, CIFAR_STD, and
-get_device().
-"""
+"""Shared constants and device helper for the fragment scoring scripts."""
 from __future__ import annotations
 
 import torch
@@ -14,7 +9,6 @@ DATA_DIR = "./data"
 SEED = 12345
 CIFAR_MEAN = CIFAR10BYOLClientData.MEAN
 CIFAR_STD = CIFAR10BYOLClientData.STD
-UPSCALE = False
 
 
 def get_device() -> torch.device:

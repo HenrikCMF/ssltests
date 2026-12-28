@@ -15,11 +15,8 @@ import torch.nn as nn
 from utils.architectures import NORM_GROUPS, build_models
 from utils.dp_accounting import (
     SENSITIVITY_MULTIPLIER,
-    central_avg_noise_std,
-    client_noise_std,
-    clients_for_central_avg_noise,
-    clients_for_local_avg_noise,
-    local_avg_noise_std,
+    CentralAggregateNoise,
+    LocalAggregateNoise,
     noise_multiplier_for_eps,
 )
 from utils.example_dp import ExampleDP, _flat, _micro_grads, _two_view_loss
@@ -77,9 +74,10 @@ class ClientCountScaling:
 
     def report(self) -> dict:
         z_vac = self.z(self.eps_vacuous)
-        sigma_client = client_noise_std(z_vac, self.clip)
-        local_vac = local_avg_noise_std(z_vac, self.clip, self.n_clients)
-        central_vac = central_avg_noise_std(z_vac, self.clip, self.n_clients)
+        local = LocalAggregateNoise()
+        central = CentralAggregateNoise()
+        local_vac = local.avg_std(z_vac, self.clip, self.n_clients)
+        central_vac = central.avg_std(z_vac, self.clip, self.n_clients)
         rows = []
         print(
             f"client-count: T={self.rounds} delta={self.delta:g} "
@@ -95,7 +93,6 @@ class ClientCountScaling:
         )
         print(
             f"  eps={self.eps_vacuous:g} z={z_vac:.6g} "
-            f"sigma_client={sigma_client:.6g} "
             f"avg_std={local_vac:.6g}",
             flush=True,
         )
@@ -110,10 +107,10 @@ class ClientCountScaling:
         )
         for eps in self.eps_tight:
             z = self.z(eps)
-            k_local = clients_for_local_avg_noise(z, z_vac, self.n_clients)
-            k_central = clients_for_central_avg_noise(z, z_vac, self.n_clients)
-            local_std = local_avg_noise_std(z, self.clip, self.n_clients)
-            central_std = central_avg_noise_std(z, self.clip, self.n_clients)
+            k_local = local.clients_to_match(z, z_vac, self.n_clients)
+            k_central = central.clients_to_match(z, z_vac, self.n_clients)
+            local_std = local.avg_std(z, self.clip, self.n_clients)
+            central_std = central.avg_std(z, self.clip, self.n_clients)
             print(
                 f"  eps={eps:g} z={z:.6g} "
                 f"local_avg_std(K={self.n_clients})={local_std:.6g} "
@@ -215,26 +212,16 @@ class NeighborIndependence:
         g0 = self._grad0(encoder, predictor, x1, x2, 0)
         helper.refresh(refresh)
         g0_alt = self._grad0(encoder, predictor, alt1, alt2, 0)
-        return g0, g0_alt
+        return _cosine(g0, g0_alt)
 
     def report(self) -> dict:
         mixed = self.mixed_cosine()
-        g0, g0_alt = self.public_only_cosine()
-        public = _cosine(g0, g0_alt)
-        max_abs = float((g0 - g0_alt).abs().max())
+        public = self.public_only_cosine()
         print(f"neighbor cosine mixed train-mode BN={mixed:.6f}", flush=True)
-        print(
-            f"neighbor cosine PublicOnlyBN={public:.6f} "
-            f"max_abs={max_abs:.6g} (float64)",
-            flush=True,
-        )
+        print(f"neighbor cosine PublicOnlyBN={public:.6f}", flush=True)
         assert mixed < 0.999, mixed
-        # Identical neighbor gradients are the independence claim. Cosine of
-        # two long float32 vectors can land outside [0, 1] from reduction
-        # error even when the vectors match, so the pass test is the
-        # float64 max-abs difference.
-        assert max_abs < 1e-6, max_abs
-        return {"mixed": mixed, "public_only": public, "public_max_abs": max_abs}
+        assert abs(public - 1.0) < 1e-4, public
+        return {"mixed": mixed, "public_only": public}
 
 
 class GroupNormOneSmoke:

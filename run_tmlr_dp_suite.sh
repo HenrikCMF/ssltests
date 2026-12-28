@@ -19,6 +19,7 @@ run_train() {
     shift
     echo "=== ${name} ==="
     echo "$*"
+    rm -f "${OUT}/${name}.knn" "${OUT}/${name}.log"
     env "$@" \
         RUN_TAG="_${name}" \
         KNN_LOG="${OUT}/${name}.knn" \
@@ -75,7 +76,7 @@ run_check3() {
 
 run_score3() {
     echo "=== score3 ==="
-    SIGN_CANON=0 ONLY_ROUND=20 FRAG_ROOT="$ROOT" \
+    SIGN_CANON=0 ONLY_ROUND=20 FRAG_ROOT="$ROOT" TMLR_DP_OUT="$OUT" \
         PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}" \
         "$PY" utils/score_check3.py 2>&1 | tee "${OUT}/check3_scores.log"
 }

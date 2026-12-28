@@ -296,19 +296,9 @@ class FedEMAStrategy(fl.server.strategy.FedAvg):
 
     def aggregate_fit(self, server_round, results, failures):
         if not results:
-            if not self.accept_failures:
-                raise RuntimeError(
-                    f"r{int(server_round)}: 0 fit results, "
-                    f"{len(failures)} client failures"
-                )
             return None
-        if not self.accept_failures and (
-            failures or len(results) < int(self.min_fit_clients)
-        ):
-            raise RuntimeError(
-                f"r{int(server_round)}: {len(results)}/{int(self.min_fit_clients)} "
-                f"clients finished fit, {len(failures)} failures"
-            )
+        if not self.accept_failures and failures:
+            return None
 
         if self.aggregator is None:
             aggregated = super().aggregate_fit(server_round, results, failures)

@@ -2,7 +2,8 @@
 
 Round 20, SIGN_CANON=0, compare_raw_cid0 metrics: client-0 hit rate, NCC vs
 the null client, LPIPS, and SSIM. An empty or NaN arm is reported and the
-table continues. Saved fragments are left in place.
+table continues. A missing round file is labeled as missing. Saved fragments
+are left in place.
 
     python utils/score_check3.py
     FRAG_ROOT=. ONLY_ROUND=20 python utils/score_check3.py
@@ -36,42 +37,32 @@ ARMS = (
 class Check3FragmentTable:
     """One scoring setup across the four check3 eps folders."""
 
-    def __init__(
-        self,
-        frag_root: str | None = None,
-        only_round: int | None = None,
-        arms: tuple = ARMS,
-    ):
-        self.frag_root = frag_root if frag_root is not None else os.environ.get(
-            "FRAG_ROOT", "."
-        )
-        self.only_round = int(
-            only_round if only_round is not None else os.environ.get("ONLY_ROUND", "20")
-        )
+    def __init__(self, frag_root=None, only_round=None, out_dir=None, arms=ARMS):
+        self.frag_root = "." if frag_root is None else frag_root
+        self.only_round = 20 if only_round is None else int(only_round)
+        self.out_dir = out_dir
         self.arms = tuple(arms)
+        self.scorer = RAW.RawCid0Scorer()
 
     def _score_arm(self, name: str, frag_dir: str) -> dict:
-        RAW.FRAG_DIR = frag_dir
-        RAW.ONLY_ROUND = self.only_round
-        RAW.QA_OUT = os.environ.get("QA_OUT", f"cid0_compare_raw_{name}")
-        RAW.MAX_ROUNDS = 0
+        qa_out = (
+            os.path.join(self.out_dir, f"cid0_compare_raw_{name}")
+            if self.out_dir
+            else f"cid0_compare_raw_{name}"
+        )
         print(f"\n===== {name}  {frag_dir}  round {self.only_round} =====", flush=True)
-        if not os.path.isdir(frag_dir):
-            print(f"{name}: missing fragment folder {frag_dir}", flush=True)
-            return {"status": "missing", "frag_dir": frag_dir, "name": name}
         try:
-            result = RAW.main()
-        except SystemExit as err:
+            result = self.scorer.score(frag_dir, self.only_round, qa_out)
+        except FileNotFoundError as err:
             print(f"{name}: {err}", flush=True)
-            return {"status": "empty_or_nan", "frag_dir": frag_dir, "name": name}
-        result = dict(result or {})
+            return {"status": "missing", "frag_dir": frag_dir, "name": name}
         result["name"] = name
         return result
 
     def report(self) -> list:
         print(
             f"check3 fragment scores: ONLY_ROUND={self.only_round} "
-            f"SIGN_CANON={os.environ.get('SIGN_CANON', '0')} "
+            f"SIGN_CANON={os.environ['SIGN_CANON']} "
             f"FRAG_ROOT={self.frag_root}",
             flush=True,
         )
@@ -88,13 +79,9 @@ class Check3FragmentTable:
             flush=True,
         )
         for row in rows:
-            status = row.get("status", "ok")
+            status = row["status"]
             if status != "ok":
-                print(
-                    f"{row.get('name', '?'):<10} {status:<12} "
-                    f"{'empty or NaN / missing':>39}",
-                    flush=True,
-                )
+                print(f"{row['name']:<10} {status:<12}", flush=True)
                 continue
             print(
                 f"{row['name']:<10} {status:<12} "
@@ -109,7 +96,11 @@ class Check3FragmentTable:
 
 
 def main() -> None:
-    Check3FragmentTable().report()
+    Check3FragmentTable(
+        frag_root=os.environ.get("FRAG_ROOT", "."),
+        only_round=int(os.environ.get("ONLY_ROUND", "20")),
+        out_dir=os.environ.get("TMLR_DP_OUT", "tmlr_dp_out"),
+    ).report()
 
 
 if __name__ == "__main__":
