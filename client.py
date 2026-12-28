@@ -5,7 +5,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 # Suffix appended to every fixed output path so two runs can share the filesystem
-# (dp_eps_sweep.py runs one point per GPU concurrently). Empty => unchanged paths.
+# (concurrent runs). Empty => unchanged paths.
 RUN_TAG = os.getenv("RUN_TAG", "")
 LOCAL_WEIGHTS = f"local_weights{RUN_TAG}"
 import numpy as np
