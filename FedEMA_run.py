@@ -54,7 +54,13 @@ def _read_dp_snr():
     return snr
 DP_SNR             = _read_dp_snr()  # target SNR_obs in dB; required for DP_MODE=layer
 
-BYOL_BASE_LR     = 0.032  # LR at batch size 128; scaled linearly with batch size
+# LR at batch size 128; scaled linearly with batch size. LR_SCALE multiplies
+# that base so a TMLR LR sweep can move the step size without changing the
+# default (LR_SCALE=1 leaves BYOL_BASE_LR at 0.032).
+LR_SCALE         = float(os.getenv("LR_SCALE", "1.0"))
+if not (LR_SCALE > 0.0) or LR_SCALE != LR_SCALE or LR_SCALE == float("inf"):
+    raise ValueError(f"LR_SCALE must be a positive finite number, got {LR_SCALE}")
+BYOL_BASE_LR     = 0.032 * LR_SCALE
 # Weight decay and EMA target rate. Defaults are the historical constants, so an
 # unset environment builds exactly the same optimizer/EMA as before. Richemond et
 # al. (arXiv:2010.10241) Sec. 3.3 needed WD 3e-8 and a 0.999 target rate for their
@@ -257,7 +263,7 @@ if __name__ == "__main__":
         orchestra_base_lr=ORCHESTRA_BASE_LR, orchestra_ref_batch=ORCHESTRA_REF_BATCH,
         orchestra_ema=ORCHESTRA_EMA, orchestra_t=ORCHESTRA_T,
         batch_size=BATCH_SIZE, use_autoscaler=USE_AUTOSCALER,
-        byol_base_lr=BYOL_BASE_LR, norm=NORM)
+        byol_base_lr=BYOL_BASE_LR, norm=NORM, lr_scale=LR_SCALE)
     if LOKI_ATTACK:
         run_logging.print_loki_summary(
             loki_mode=LOKI_MODE, loki_extract_all=_loki_extract_all,

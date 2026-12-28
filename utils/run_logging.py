@@ -62,15 +62,20 @@ def print_data_summary(*, dataset, classes_per_client, dataset_fraction, num_cli
 def print_ssl_summary(*, ssl_method, orchestra_g, orchestra_l, orchestra_proj_dim,
                       orchestra_memory, orchestra_base_lr, orchestra_ref_batch,
                       orchestra_ema, orchestra_t, batch_size, use_autoscaler,
-                      byol_base_lr, norm="bn", out=print):
+                      byol_base_lr, norm="bn", lr_scale=1.0, out=print):
     if ssl_method == "orchestra":
         tls = (f"  G={orchestra_g} L={orchestra_l} D={orchestra_proj_dim} "
                f"mem={orchestra_memory} "
                f"lr={orchestra_base_lr}*{batch_size}/{orchestra_ref_batch} "
                f"ema={orchestra_ema} T={orchestra_t}")
     else:
-        tls = f"  autoscaler={use_autoscaler} lr={byol_base_lr}*{batch_size}/128"
-    out(f"[SSL] method={ssl_method}" + tls + f"  norm={norm}")
+        tls = (f"  autoscaler={use_autoscaler} lr={byol_base_lr}*{batch_size}/128"
+               f" lr_scale={lr_scale:g}")
+    extra = ""
+    if norm == "gn":
+        from utils.architectures import NORM_GROUPS
+        extra = f" groups={NORM_GROUPS}"
+    out(f"[SSL] method={ssl_method}" + tls + f"  norm={norm}{extra}")
 
 
 def print_loki_summary(*, loki_mode, loki_extract_all, loki_arm_target_only,

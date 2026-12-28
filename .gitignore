@@ -1,6 +1,7 @@
 __pycache__/
 .vscode/
 dp_sweep_out/
+tmlr_dp_out/
 temp_files/
 sweep/
 old_files/

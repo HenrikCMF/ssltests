@@ -129,6 +129,33 @@ def noise_std_for_eps(eps: float, delta: float, rounds: int, clip: float) -> flo
     return noise_multiplier_for_eps(eps, delta, rounds) * sensitivity
 
 
+def client_sigma_eff(z: float, clip: float, n_clients: int) -> float:
+    """Averaged client-level noise scale sigma_eff = z C / K.
+
+    Each of K clients releases a z-multiplier Gaussian of clip C. After the
+    server averages those K updates the per-coordinate scale used by the
+    TMLR client-count check is z C / K.
+    """
+    if n_clients < 1:
+        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
+    if clip <= 0.0:
+        raise ValueError(f"clip must be > 0, got {clip}")
+    if z < 0.0:
+        raise ValueError(f"noise multiplier must be >= 0, got {z}")
+    return float(z) * float(clip) / float(n_clients)
+
+
+def clients_for_sigma_eff(z_target: float, z_ref: float, n_ref: int) -> float:
+    """K such that z_target C / K equals z_ref C / n_ref."""
+    if n_ref < 1:
+        raise ValueError(f"n_ref must be >= 1, got {n_ref}")
+    if z_ref <= 0.0:
+        raise ValueError(f"z_ref must be > 0, got {z_ref}")
+    if z_target < 0.0:
+        raise ValueError(f"z_target must be >= 0, got {z_target}")
+    return float(n_ref) * float(z_target) / float(z_ref)
+
+
 # ---------------------------------------------------------------------------
 # Example-level accountant: Poisson-subsampled Gaussian (RDP)
 # ---------------------------------------------------------------------------
@@ -531,4 +558,19 @@ if __name__ == "__main__":
     print(
         f"joint T-lot solve: z_joint(eps=30)={z_joint30:.4f} "
         f"z_layer={z_layer30:.4f} z_joint(eps=8)={z_joint8:.4f}"
+    )
+
+    # 8. Client-count scaling used by the TMLR negative-result check:
+    #    sigma_eff = z C / K. Match the 5-client vacuous eps=1e18 scale at
+    #    a non-vacuous eps and report the required K.
+    z_vac = noise_multiplier_for_eps(1e18, 1e-5, 100)
+    z_tight = noise_multiplier_for_eps(100.0, 1e-5, 100)
+    k_need = clients_for_sigma_eff(z_tight, z_vac, 5)
+    assert abs(client_sigma_eff(z_vac, 1e6, 5) - z_vac * 1e6 / 5.0) < 1e-18
+    assert k_need > 5.0
+    print(
+        f"client-count scaling: z(eps=1e18,T=100)={z_vac:.6g} "
+        f"z(eps=100,T=100)={z_tight:.6g} "
+        f"sigma_eff(K=5,eps=1e18)={client_sigma_eff(z_vac, 1e6, 5):.6g} "
+        f"K for eps=100 at that sigma_eff={k_need:.6g}"
     )

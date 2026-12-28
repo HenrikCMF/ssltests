@@ -21,7 +21,8 @@ ORCHESTRA_PROJ_DIM = 512
 # GroupNorm group count. It divides every width this file builds:
 # ResNet-18 channels 64/128/256/512, the BYOL MLP's 4096, and Orchestra's 512.
 # Default is 32. NORM_GROUPS=16 matches Richemond et al. (arXiv:2010.10241) Sec.
-# 3.3, which is the setting their GN+WS BYOL was measured at.
+# 3.3, which is the setting their GN+WS BYOL was measured at. NORM_GROUPS=1 is
+# LayerNorm-equivalent: each example is normalized over all channels.
 NORM_GROUPS = int(os.getenv("NORM_GROUPS", "32"))
 if NORM_GROUPS < 1:
     raise ValueError(f"NORM_GROUPS must be >= 1, got {NORM_GROUPS}")

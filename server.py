@@ -25,7 +25,7 @@ from orchestra import global_clustering, pack_centroids, unpack_centroids
 from robust_aggregate import RandomAggregator
 
 # Suffix appended to every fixed output path so two runs can share the filesystem
-# (dp_eps_sweep.py runs one point per GPU concurrently). Empty => unchanged paths.
+# (concurrent runs). Empty => unchanged paths.
 RUN_TAG = os.getenv("RUN_TAG", "")
 EVAL_MODEL_PATH = f"eval_model{RUN_TAG}.pth"
 
