@@ -25,6 +25,7 @@ from utils.dp_accounting import (
     subsampled_gaussian_epsilon,
 )
 from utils.example_dp import ExampleDP, count_clip_layers
+from utils.layer_client_dp import LayerClientDP
 import pickle
 
 # DP_MODE values. "1" stays the client-wise clip+noise mechanism so existing
@@ -45,14 +46,17 @@ _DP_MODE_ALIASES = {
     "per-example": "example",
     "perexample": "example",
     "per_example": "example",
+    "layer-dp": "layer-dp",
+    "layerdp": "layer-dp",
+    "per-layer-dp": "layer-dp",
 }
 
 
 def parse_dp_mode(raw) -> str:
-    """Map a DP_MODE string to 'off', 'client', 'layer', or 'example'."""
+    """Map a DP_MODE string to 'off', 'client', 'layer', 'layer-dp', or 'example'."""
     key = str(raw).strip().lower()
     if key not in _DP_MODE_ALIASES:
-        known = "off/0, client/1, layer, example/per-example"
+        known = "off/0, client/1, layer, layer-dp, example/per-example"
         raise ValueError(f"DP_MODE must be one of {known}, got {raw!r}")
     return _DP_MODE_ALIASES[key]
 
@@ -230,6 +234,7 @@ class FedClient(fl.client.NumPyClient):
                  dp_calibrate: bool = False,
                  dp_mode: str | None = None,
                  dp_snr: float | None = None,
+                 dp_layer_bounds: str | None = None,
                  use_autoscaler: bool = False,
                  use_compile: bool = False,
                  use_async_save: bool = False,
@@ -271,6 +276,9 @@ class FedClient(fl.client.NumPyClient):
         #     lot's Poisson draw, so they are one joint subsampled-Gaussian
         #     release of sensitivity C*sqrt(K). Each layer is noised with
         #     multiplier z_joint*sqrt(K). The upload is not noised again.
+        #   layer-dp — client-level DP with per-layer clipping. Each module
+        #     is clipped to a bound fixed from an unperturbed calibration
+        #     run, then noised so the composed GDP loss equals dp_eps.
         # Passing dp=True with dp_mode left unset keeps the client mechanism.
         if dp_mode is None:
             dp_mode = "client" if dp else "off"
@@ -310,6 +318,26 @@ class FedClient(fl.client.NumPyClient):
                     "(10*log10 of signal energy over noise energy). "
                     "Example: DP_MODE=layer DP_SNR=10"
                 )
+        self.layer_dp = None
+        self.dp_layer_bounds = dp_layer_bounds
+        if self.dp_mode == "layer-dp":
+            bounds_path = dp_layer_bounds or f"dp_layer_cal{RUN_TAG}"
+            self.dp_layer_bounds = bounds_path
+            if self.dp_calibrate:
+                self.layer_dp = LayerClientDP.for_calibration(bounds_path)
+            else:
+                self.layer_dp = LayerClientDP.load(
+                    bounds_path, eps=self.dp_eps, delta=self.dp_delta,
+                    rounds=self.total_rounds,
+                )
+                if self.cid == 0:
+                    print(
+                        f"[DP-LAYER] eps={self.dp_eps:g} delta={self.dp_delta:g} "
+                        f"rounds={self.total_rounds} implied_SNR={self.layer_dp.snr_db:.4g} dB "
+                        f"composed_eps={self.layer_dp.composed_eps:.6g} "
+                        f"bounds={bounds_path}",
+                        flush=True,
+                    )
         # Fresh RNG per client instance. FedClient is rebuilt every round, so this
         # draws new OS entropy each round — noise must never repeat across rounds.
         self._dp_rng = np.random.default_rng()
@@ -759,7 +787,8 @@ class FedClient(fl.client.NumPyClient):
 
         Both modes send global + (update + noise), where update = local - global.
         'client' is the flat clip + one sigma (see below). 'layer' noises each
-        tensor on its own (see _apply_layer_noise).
+        tensor on its own (see _apply_layer_noise). 'layer-dp' clips each
+        module to a calibrated bound and adds client-level Gaussian noise.
         """
         updates = [l.astype(np.float64) - g.astype(np.float64)
                    for l, g in zip(local_params, global_params)]
@@ -768,10 +797,18 @@ class FedClient(fl.client.NumPyClient):
         if self.dp_calibrate:
             if self.cid == 0:
                 self._report_calibration(updates, total_norm)
+            if self.dp_mode == "layer-dp":
+                self.layer_dp.record(
+                    updates, self._param_keys(len(updates)),
+                    int(self.NUM_ROUND), self.cid,
+                )
             return local_params
 
         if self.dp_mode == "layer":
             return self._apply_layer_noise(updates, global_params)
+
+        if self.dp_mode == "layer-dp":
+            return self._apply_layer_dp(updates, global_params)
 
         return self._apply_client_noise(updates, global_params, total_norm)
 
@@ -912,6 +949,25 @@ class FedClient(fl.client.NumPyClient):
                       f"layers. The SNR above is the pre-cast mechanism ***")
         return out
 
+    def _apply_layer_dp(self, updates, global_params):
+        """Per-layer clip to calibrated bounds, then client-level Gaussian noise."""
+        keys = self._param_keys(len(updates))
+        out, stats = self.layer_dp.apply(
+            updates, global_params, keys, int(self.NUM_ROUND), self._dp_rng,
+        )
+        if self.cid == 0:
+            print(
+                f"r{int(self.NUM_ROUND)} dp(layer-dp): eps={self.dp_eps:g} "
+                f"delta={self.dp_delta:g} implied_SNR={stats['snr_db']:.4g} dB  "
+                f"layers_clipped={stats['n_clipped']}/{stats['layers']} "
+                f"clip_frac={stats['clip_frac']:.4g}  "
+                f"|update|={stats['signal_norm']:.4g} "
+                f"|clipped|={stats['clipped_norm']:.4g} "
+                f"|noise|={stats['noise_norm']:.4g}",
+                flush=True,
+            )
+        return out
+
     def _report_calibration(self, updates, total_norm):
         """Report the update norms a flat clip would bound."""
         keys = self._param_keys(len(updates))
@@ -960,6 +1016,7 @@ def _check_layer_noise() -> None:
     assert parse_dp_mode("1") == "client"
     assert parse_dp_mode("layer-wise") == "layer"
     assert parse_dp_mode("example") == "example"
+    assert parse_dp_mode("layer-dp") == "layer-dp"
     assert parse_dp_mode("per-example") == "example"
     assert parse_dp_mode("perexample") == "example"
     assert parse_dp_mode("per_example") == "example"
@@ -1069,3 +1126,5 @@ def _check_layer_noise() -> None:
 
 if __name__ == "__main__":
     _check_layer_noise()
+    from utils.layer_client_dp import _check_layer_client_dp
+    _check_layer_client_dp()

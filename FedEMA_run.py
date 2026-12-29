@@ -53,6 +53,7 @@ def _read_dp_snr():
         raise ValueError(f"DP_SNR must be a finite number of dB, got {raw!r}")
     return snr
 DP_SNR             = _read_dp_snr()  # target SNR_obs in dB; required for DP_MODE=layer
+DP_LAYER_BOUNDS    = os.getenv("DP_LAYER_BOUNDS", f"dp_layer_cal{os.getenv('RUN_TAG', '')}")
 
 # LR at batch size 128; scaled linearly with batch size. LR_SCALE multiplies
 # that base so a TMLR LR sweep can move the step size without changing the
@@ -185,6 +186,7 @@ def client_fn(context: Context) -> fl.client.Client:
         dp_clip=DP_CLIP,
         dp_calibrate=DP_CALIBRATE,
         dp_snr=DP_SNR,
+        dp_layer_bounds=DP_LAYER_BOUNDS,
         use_autoscaler=USE_AUTOSCALER,
         use_compile=USE_COMPILE,
         use_async_save=USE_ASYNC_IO,
