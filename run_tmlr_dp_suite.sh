@@ -76,9 +76,14 @@ run_check3() {
 
 run_score3() {
     echo "=== score3 ==="
-    SIGN_CANON=0 ONLY_ROUND=20 FRAG_ROOT="$ROOT" TMLR_DP_OUT="$OUT" \
-        PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}" \
-        "$PY" utils/score_check3.py 2>&1 | tee "${OUT}/check3_scores.log"
+    local name
+    for name in check3_eps8 check3_eps100 check3_eps1e6 check3_eps1e18; do
+        echo "=== score ${name} ==="
+        FRAG_DIR="fragments_${name}" \
+            QA_OUT="${OUT}/cid0_compare_raw_${name}" \
+            PYTHONPATH="${ROOT}${PYTHONPATH:+:$PYTHONPATH}" \
+            "$PY" utils/compare_raw_cid0.py 2>&1 | tee "${OUT}/score_${name}.log"
+    done
 }
 
 run_check4_loki0() {
