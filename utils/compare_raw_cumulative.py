@@ -27,14 +27,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # Run from the repo root (`python utils/compare_raw_cumulative.py`); sys.path[0]
-# is utils/, so add the repo root for reconstruction_test and keep utils/ for the
-# sibling imports below.
+# is utils/, so add the repo root and keep utils/ for the sibling imports below.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import compare_cid0 as C
 import compare_raw_cid0 as RAW
 import regroup_fragments as RG
-import reconstruction_test as R
+from utils import score_common as R
 
 FRAG_DIR = os.environ.get("FRAG_DIR", "fragments")
 OUT_DIR = os.environ.get("OUT_DIR", "cid0_raw_curve")

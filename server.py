@@ -714,6 +714,13 @@ class FedEMAStrategyWithKnn(FedEMAStrategy):
         return out
 
     def aggregate_fit(self, server_round, results, failures):
+        if not self.accept_failures and (
+            failures or len(results) < int(self.min_fit_clients)
+        ):
+            raise RuntimeError(
+                f"r{int(server_round)}: {len(results)}/{int(self.min_fit_clients)} "
+                f"clients finished fit, {len(failures)} failures"
+            )
         if self.loki_enabled:
             # Refresh the proxy->partition map from the clients' reported ids.
             for client, fit_res in results:

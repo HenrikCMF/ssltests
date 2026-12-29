@@ -10,11 +10,11 @@ import torchvision
 
 # These scripts live in utils/ but are run from the repo root (see sweep/*.py).
 # Python puts THIS file's directory first on sys.path, so the root-level modules
-# (reconstruction_test, dataloader, ...) and the utils.* package paths below are
-# not importable without the repo root on the path.
+# (dataloader, ...) and the utils.* package paths below are not importable
+# without the repo root on the path.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import reconstruction_test as R
+from utils import score_common as R
 from utils.architectures import ResNet18Projv3
 
 # ---------------------------------------------------------------------------- #

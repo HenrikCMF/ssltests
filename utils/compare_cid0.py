@@ -33,10 +33,10 @@ from PIL import Image
 from torchvision.utils import make_grid, save_image
 
 # Run from the repo root (`python utils/compare_cid0.py`); sys.path[0] is utils/,
-# so add the repo root for reconstruction_test and the utils.* siblings below.
+# so add the repo root for the utils.* siblings below.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import reconstruction_test as R
+from utils import score_common as R
 
 RECON_DIR   = os.environ.get("RECON_DIR", "cluster_recons")
 CLUSTER_DIR = os.environ.get("CLUSTER_DIR", "fragments_clustered")   # bins that produced the reconstructions

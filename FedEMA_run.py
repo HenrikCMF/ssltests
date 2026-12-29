@@ -115,6 +115,10 @@ USE_ASYNC_IO       = True
 from attacks import Loki, LokiConfig
 
 LOKI_ATTACK        = os.getenv("LOKI_ATTACK", "1") == "1"
+# Suite runs set FAIL_ON_CLIENT_LOSS=1 so a CUDA OOM that drops a client
+# aborts the process. Unset keeps Flower's default of aggregating the
+# clients that did return.
+FAIL_ON_CLIENT_LOSS = os.getenv("FAIL_ON_CLIENT_LOSS", "0") == "1"
 LOKI_TARGET_CID    = 0
 
 LOKI_EXTRACT_ALL   = False
@@ -299,6 +303,7 @@ if __name__ == "__main__":
         fraction_evaluate=0.0,
         min_fit_clients=NUM_CLIENTS,
         min_available_clients=NUM_CLIENTS,
+        accept_failures=not FAIL_ON_CLIENT_LOSS,
         data_dir="./data",
         dataset=DATASET,
         k=200,

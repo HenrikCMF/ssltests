@@ -129,31 +129,35 @@ def noise_std_for_eps(eps: float, delta: float, rounds: int, clip: float) -> flo
     return noise_multiplier_for_eps(eps, delta, rounds) * sensitivity
 
 
-def client_sigma_eff(z: float, clip: float, n_clients: int) -> float:
-    """Averaged client-level noise scale sigma_eff = z C / K.
+class AggregateNoise:
+    """Aggregate noise after K clients. Subclasses set the K exponent.
 
-    Each of K clients releases a z-multiplier Gaussian of clip C. After the
-    server averages those K updates the per-coordinate scale used by the
-    TMLR client-count check is z C / K.
+    `_apply_client_noise` uses sigma = SENSITIVITY_MULTIPLIER * z * C.
+    Local averaging of K independent draws scales as K**0.5. The central
+    convention adds noise once to the mean and scales as K.
     """
-    if n_clients < 1:
-        raise ValueError(f"n_clients must be >= 1, got {n_clients}")
-    if clip <= 0.0:
-        raise ValueError(f"clip must be > 0, got {clip}")
-    if z < 0.0:
-        raise ValueError(f"noise multiplier must be >= 0, got {z}")
-    return float(z) * float(clip) / float(n_clients)
+
+    exponent = 1.0
+
+    def avg_std(self, z: float, clip: float, n_clients: int) -> float:
+        sigma = SENSITIVITY_MULTIPLIER * float(z) * float(clip)
+        return sigma / (float(n_clients) ** self.exponent)
+
+    def clients_to_match(self, z_target: float, z_ref: float, n_ref: int) -> float:
+        ratio = float(z_target) / float(z_ref)
+        return float(n_ref) * (ratio ** (1.0 / self.exponent))
 
 
-def clients_for_sigma_eff(z_target: float, z_ref: float, n_ref: int) -> float:
-    """K such that z_target C / K equals z_ref C / n_ref."""
-    if n_ref < 1:
-        raise ValueError(f"n_ref must be >= 1, got {n_ref}")
-    if z_ref <= 0.0:
-        raise ValueError(f"z_ref must be > 0, got {z_ref}")
-    if z_target < 0.0:
-        raise ValueError(f"z_target must be >= 0, got {z_target}")
-    return float(n_ref) * float(z_target) / float(z_ref)
+class LocalAggregateNoise(AggregateNoise):
+    """Implemented local mechanism: FedAvg of K independent client Gaussians."""
+
+    exponent = 0.5
+
+
+class CentralAggregateNoise(AggregateNoise):
+    """Central-DP convention: noise added once to the aggregate mean."""
+
+    exponent = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -560,17 +564,25 @@ if __name__ == "__main__":
         f"z_layer={z_layer30:.4f} z_joint(eps=8)={z_joint8:.4f}"
     )
 
-    # 8. Client-count scaling used by the TMLR negative-result check:
-    #    sigma_eff = z C / K. Match the 5-client vacuous eps=1e18 scale at
-    #    a non-vacuous eps and report the required K.
+    # 8. Client-count scaling for the implemented local mechanism.
+    #    Each client adds N(0, sigma^2) with sigma = 2 z C. Averaging K
+    #    independent copies leaves std sigma/sqrt(K), so K grows with
+    #    (z_tight / z_vac)^2. The central-DP convention (noise once on
+    #    the mean) is linear in the z ratio and is checked separately.
     z_vac = noise_multiplier_for_eps(1e18, 1e-5, 100)
     z_tight = noise_multiplier_for_eps(100.0, 1e-5, 100)
-    k_need = clients_for_sigma_eff(z_tight, z_vac, 5)
-    assert abs(client_sigma_eff(z_vac, 1e6, 5) - z_vac * 1e6 / 5.0) < 1e-18
-    assert k_need > 5.0
+    local = LocalAggregateNoise()
+    central = CentralAggregateNoise()
+    local_std = local.avg_std(z_vac, 1e6, 5)
+    assert abs(local_std - (SENSITIVITY_MULTIPLIER * z_vac * 1e6) / math.sqrt(5)) < 1e-18
+    k_local = local.clients_to_match(z_tight, z_vac, 5)
+    k_central = central.clients_to_match(z_tight, z_vac, 5)
+    assert abs(k_local - 5.0 * (z_tight / z_vac) ** 2) < 1e-6
+    assert abs(k_central - 5.0 * (z_tight / z_vac)) < 1e-9
+    assert k_local > k_central > 5.0
     print(
-        f"client-count scaling: z(eps=1e18,T=100)={z_vac:.6g} "
-        f"z(eps=100,T=100)={z_tight:.6g} "
-        f"sigma_eff(K=5,eps=1e18)={client_sigma_eff(z_vac, 1e6, 5):.6g} "
-        f"K for eps=100 at that sigma_eff={k_need:.6g}"
+        f"client-count local: multiplier={SENSITIVITY_MULTIPLIER:g} "
+        f"z(eps=1e18,T=100)={z_vac:.6g} z(eps=100,T=100)={z_tight:.6g} "
+        f"avg_std(K=5,eps=1e18)={local_std:.6g} "
+        f"K_local={k_local:.6g} K_central={k_central:.6g}"
     )

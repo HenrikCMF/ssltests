@@ -1,7 +1,7 @@
 """CPU checks for the TMLR DP negative-result suite.
 
 Prints the client-count scaling, the mixed-BN vs public-only neighbor
-cosine on ResNet-18 BYOL, and smoke-tests NORM_GROUPS=1 and LR_SCALE.
+gradients on ResNet-18 BYOL, and smoke-tests NORM_GROUPS=1 and LR_SCALE.
 """
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ import torch.nn as nn
 
 from utils.architectures import NORM_GROUPS, build_models
 from utils.dp_accounting import (
-    client_sigma_eff,
-    clients_for_sigma_eff,
+    SENSITIVITY_MULTIPLIER,
+    CentralAggregateNoise,
+    LocalAggregateNoise,
     noise_multiplier_for_eps,
 )
 from utils.example_dp import ExampleDP, _flat, _micro_grads, _two_view_loss
@@ -36,12 +37,16 @@ def _flat_grads(module: nn.Module) -> torch.Tensor:
         if p.requires_grad:
             g = p.grad
             parts.append(
-                torch.zeros(p.numel()) if g is None else g.detach().flatten().float().cpu()
+                torch.zeros(p.numel(), dtype=torch.float64)
+                if g is None
+                else g.detach().flatten().double().cpu()
             )
     return torch.cat(parts)
 
 
 def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    a = a.double()
+    b = b.double()
     return float(torch.dot(a, b) / (a.norm() * b.norm() + 1e-12))
 
 
@@ -69,30 +74,62 @@ class ClientCountScaling:
 
     def report(self) -> dict:
         z_vac = self.z(self.eps_vacuous)
-        sigma_vac = client_sigma_eff(z_vac, self.clip, self.n_clients)
+        local = LocalAggregateNoise()
+        central = CentralAggregateNoise()
+        local_vac = local.avg_std(z_vac, self.clip, self.n_clients)
+        central_vac = central.avg_std(z_vac, self.clip, self.n_clients)
         rows = []
         print(
             f"client-count: T={self.rounds} delta={self.delta:g} "
             f"C={self.clip:g} K={self.n_clients} "
-            f"sigma_eff=z*C/K",
+            f"sensitivity_multiplier={SENSITIVITY_MULTIPLIER:g}",
+            flush=True,
+        )
+        print(
+            "  implemented local mechanism: each client adds "
+            "N(0, sigma^2) with sigma = multiplier * z * C; "
+            "FedAvg of K independent copies has std sigma/sqrt(K)",
             flush=True,
         )
         print(
             f"  eps={self.eps_vacuous:g} z={z_vac:.6g} "
-            f"sigma_eff={sigma_vac:.6g}",
+            f"avg_std={local_vac:.6g}",
+            flush=True,
+        )
+        print(
+            "  central-DP convention (not implemented): noise added once "
+            "to the aggregate mean, std = multiplier * z * C / K",
+            flush=True,
+        )
+        print(
+            f"  eps={self.eps_vacuous:g} central_avg_std={central_vac:.6g}",
             flush=True,
         )
         for eps in self.eps_tight:
             z = self.z(eps)
-            k_need = clients_for_sigma_eff(z, z_vac, self.n_clients)
-            sigma = client_sigma_eff(z, self.clip, self.n_clients)
+            k_local = local.clients_to_match(z, z_vac, self.n_clients)
+            k_central = central.clients_to_match(z, z_vac, self.n_clients)
+            local_std = local.avg_std(z, self.clip, self.n_clients)
+            central_std = central.avg_std(z, self.clip, self.n_clients)
             print(
-                f"  eps={eps:g} z={z:.6g} sigma_eff(K={self.n_clients})={sigma:.6g} "
-                f"K_required={k_need:.6g}",
+                f"  eps={eps:g} z={z:.6g} "
+                f"local_avg_std(K={self.n_clients})={local_std:.6g} "
+                f"K_required_local={k_local:.6g} "
+                f"central_avg_std(K={self.n_clients})={central_std:.6g} "
+                f"K_required_central={k_central:.6g}",
                 flush=True,
             )
-            rows.append({"eps": eps, "z": z, "k_required": k_need})
-        return {"z_vacuous": z_vac, "sigma_vacuous": sigma_vac, "rows": rows}
+            rows.append({
+                "eps": eps,
+                "z": z,
+                "k_required": k_local,
+                "k_required_central": k_central,
+            })
+        return {
+            "z_vacuous": z_vac,
+            "sigma_vacuous": local_vac,
+            "rows": rows,
+        }
 
 
 class NeighborIndependence:
