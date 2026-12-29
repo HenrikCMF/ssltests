@@ -416,9 +416,41 @@ def eps_for_noise_std(sigma: float, delta: float, rounds: int, clip: float) -> f
         return math.inf
     sensitivity = SENSITIVITY_MULTIPLIER * clip
     mu_total = math.sqrt(rounds) * sensitivity / sigma
+    return eps_for_gdp_mu(mu_total, delta)
+
+
+def eps_for_gdp_mu(mu: float, delta: float) -> float:
+    """(eps, delta) of a mu-GDP mechanism. Inverse of `mu_for_eps_delta`."""
+    if mu <= 0.0:
+        return 0.0
+    if not (0.0 < delta < 1.0):
+        raise ValueError(f"delta must be in (0, 1), got {delta}")
     # delta is decreasing in eps at fixed mu.
-    hi = _expand(lambda e: gdp_delta(e, mu_total), delta, 1.0, increasing=False)
-    return _bisect(lambda e: gdp_delta(e, mu_total), delta, 1e-9, hi, increasing=False)
+    hi = _expand(lambda e: gdp_delta(e, mu), delta, 1.0, increasing=False)
+    return _bisect(lambda e: gdp_delta(e, mu), delta, 1e-9, hi, increasing=False)
+
+
+def layer_gdp_mu(clips, sigmas) -> float:
+    """One-round GDP mu of independent per-layer Gaussian releases.
+
+    Replace-one-client: layer l has L2 sensitivity 2 C_l after clipping to
+    C_l, and noise std sigma_l, so mu_l = 2 C_l / sigma_l. Independent
+    Gaussians compose as mu = sqrt(sum_l mu_l^2). A silent layer (C_l = 0
+    and sigma_l = 0) adds nothing.
+    """
+    acc = 0.0
+    for clip, sigma in zip(clips, sigmas):
+        clip = float(clip)
+        sigma = float(sigma)
+        if clip <= 0.0 and sigma <= 0.0:
+            continue
+        if clip <= 0.0 or sigma <= 0.0:
+            raise ValueError(
+                f"layer clip and noise must both be positive, got C={clip}, sigma={sigma}"
+            )
+        mu_l = SENSITIVITY_MULTIPLIER * clip / sigma
+        acc += mu_l * mu_l
+    return math.sqrt(acc)
 
 
 if __name__ == "__main__":
@@ -574,3 +606,12 @@ if __name__ == "__main__":
         f"sigma_eff(K=5,eps=1e18)={client_sigma_eff(z_vac, 1e6, 5):.6g} "
         f"K for eps=100 at that sigma_eff={k_need:.6g}"
     )
+
+    # 9. Per-layer GDP: two layers, replace-one-client. mu_l = 2 C_l / sigma_l,
+    #    composed mu = sqrt(mu_1^2 + mu_2^2). The isotropic helper is the
+    #    special case of one layer.
+    mu_iso = layer_gdp_mu([1.0], [noise_std_for_eps(8.0, 1e-5, rounds=1, clip=1.0)])
+    assert abs(eps_for_gdp_mu(mu_iso, 1e-5) - 8.0) / 8.0 < 1e-3, mu_iso
+    mu_two = layer_gdp_mu([1.0, 2.0], [0.5, 1.0])
+    assert abs(mu_two - math.sqrt((2.0 / 0.5) ** 2 + (4.0 / 1.0) ** 2)) < 1e-12
+    print(f"per-layer GDP: isotropic round-trip mu={mu_iso:.6g} two-layer mu={mu_two:.6g}")
